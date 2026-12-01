@@ -1,0 +1,71 @@
+services:
+  freqtrade-core:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: freqtrade-apex:latest
+    container_name: freqtrade-core
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /app
+    volumes:
+      - ./user_data:/app/user_data
+      - ./ai_supervisor_state.json:/app/ai_supervisor_state.json
+    command: freqtrade trade --config user_data/config_futures.live.json --strategy ApexDualAlpha_Omni_V32_LiveReady
+
+  freqtrade-supervisor:
+    image: freqtrade-apex:latest
+    container_name: freqtrade-supervisor
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /app
+    environment:
+      - PYTHONUNBUFFERED=1
+      - EXECUTION_DISABLED=1
+    volumes:
+      - ./user_data:/app/user_data
+      - ./ai_supervisor_daemon.py:/app/ai_supervisor_daemon.py
+      - ./ai_supervisor_state.json:/app/ai_supervisor_state.json
+      - ./ai_supervisor.log:/app/ai_supervisor.log
+    command: python3 -u ai_supervisor_daemon.py
+
+  freqtrade-derivatives:
+    image: freqtrade-apex:latest
+    container_name: freqtrade-derivatives
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /app
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./user_data:/app/user_data
+    command: python3 -u user_data/modules/derivatives_feed_collector.py
+
+  freqtrade-sentiment:
+    image: freqtrade-apex:latest
+    container_name: freqtrade-sentiment
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /app
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./user_data:/app/user_data
+    command: python3 -u user_data/modules/news_sentiment_daemon.py
+
+  freqtrade-dashboard:
+    image: freqtrade-apex:latest
+    container_name: freqtrade-dashboard
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    working_dir: /app
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./user_data:/app/user_data
+      - ./dashboard_server.py:/app/dashboard_server.py
+      - ./ai_supervisor_state.json:/app/ai_supervisor_state.json
+    command: python3 -u dashboard_server.py

@@ -11,6 +11,7 @@ import os
 import time
 import json
 import base64
+import sqlite3
 import logging
 import signal
 from datetime import datetime, timezone
@@ -22,9 +23,29 @@ import pandas as pd
 import numpy as np
 import talib.abstract as ta
 import ccxt
+from logging.handlers import RotatingFileHandler
 
-# Setup structured logging
-log_handlers = [logging.FileHandler("ai_supervisor.log", mode="a", encoding="utf-8")]
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """Safe rotating file handler that falls back to truncation if rename is locked (Windows WinError 32) or bind-mounted (Docker EBUSY)."""
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            try:
+                if self.stream:
+                    self.stream.close()
+                    self.stream = None
+                with open(self.baseFilename, 'w', encoding=self.encoding or 'utf-8') as f:
+                    f.truncate(0)
+                if not self.delay:
+                    self.stream = self._open()
+            except Exception:
+                pass
+
+# Setup structured logging with bounded disk rotation
+log_handlers = [
+    SafeRotatingFileHandler("ai_supervisor.log", maxBytes=10*1024*1024, backupCount=5, encoding="utf-8")
+]
 if sys.stdout is not None:
     try:
         log_handlers.append(logging.StreamHandler(sys.stdout))
@@ -40,13 +61,14 @@ logger = logging.getLogger("AISupervisor")
 
 
 class FreqtradeClient:
-    """Robust REST API Client for local Freqtrade instance."""
-    def __init__(self, base_url: str, username: str, password: str):
+    """Robust REST API Client for local Freqtrade instance with SQLite fallback."""
+    def __init__(self, base_url: str, username: str, password: str, db_path: Optional[str] = None):
         self.base_url = base_url.rstrip('/')
         self.username = username
         self.password = password
         self.access_token = None
         self.token_expiry = 0
+        self.db_path = db_path
 
     def login(self) -> bool:
         url = f"{self.base_url}/api/v1/token/login"
@@ -98,15 +120,128 @@ class FreqtradeClient:
         except Exception:
             return False
 
+    def _get_status_from_sqlite(self) -> List[Dict[str, Any]]:
+        """Fallback to read active trades directly from SQLite database."""
+        db_paths = [
+            getattr(self, "db_path", None),
+            "/app/user_data/tradesv3.live.sqlite",
+            "user_data/tradesv3.live.sqlite",
+            os.path.join(os.path.dirname(__file__), "user_data", "tradesv3.live.sqlite"),
+            "/app/user_data/tradesv3.dryrun.sqlite",
+            "user_data/tradesv3.dryrun.sqlite",
+            os.path.join(os.path.dirname(__file__), "user_data", "tradesv3.dryrun.sqlite"),
+        ]
+        target_db = None
+        for p in db_paths:
+            if p and os.path.exists(p):
+                target_db = p
+                break
+        if not target_db:
+            logger.warning("[SQLITE-FALLBACK] No SQLite database found for fallback get_status.")
+            return []
+
+        try:
+            conn = sqlite3.connect(f"file:{target_db}?mode=ro", uri=True, timeout=15.0)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            query = """
+                SELECT id, pair, base_currency, stake_currency, is_open,
+                       open_rate, close_rate, realized_profit, stake_amount,
+                       amount, open_date, close_date, stop_loss, stop_loss_pct,
+                       initial_stop_loss, initial_stop_loss_pct, max_rate, min_rate,
+                       strategy, enter_tag, leverage, is_short, liquidation_price
+                FROM trades
+                WHERE is_open = 1
+            """
+            rows = cursor.execute(query).fetchall()
+
+            open_orders_map = {}
+            try:
+                order_rows = cursor.execute("""
+                    SELECT id, ft_trade_id, order_id, ft_is_open, status, side,
+                           order_type, price, amount, filled, remaining, order_date
+                    FROM orders
+                    WHERE ft_is_open = 1
+                """).fetchall()
+                for o in order_rows:
+                    tid = o['ft_trade_id']
+                    if tid not in open_orders_map:
+                        open_orders_map[tid] = []
+                    open_orders_map[tid].append({
+                        "id": o['order_id'] or str(o['id']),
+                        "order_id": o['order_id'],
+                        "side": o['side'],
+                        "order_type": o['order_type'],
+                        "price": float(o['price'] or 0.0),
+                        "amount": float(o['amount'] or 0.0),
+                        "filled": float(o['filled'] or 0.0),
+                        "remaining": float(o['remaining'] or 0.0),
+                        "status": o['status'],
+                        "is_open": bool(o['ft_is_open']),
+                        "order_date": o['order_date']
+                    })
+            except Exception as o_err:
+                logger.debug(f"[SQLITE-FALLBACK] Error querying orders table: {o_err}")
+
+            conn.close()
+
+            results = []
+            for r in rows:
+                tid = r['id']
+                t_orders = open_orders_map.get(tid, [])
+                open_order_id = t_orders[0]["order_id"] if t_orders else None
+
+                trade_dict = {
+                    "trade_id": tid,
+                    "id": tid,
+                    "pair": r['pair'],
+                    "base_currency": r['base_currency'],
+                    "quote_currency": r['stake_currency'],
+                    "is_open": bool(r['is_open']),
+                    "is_short": bool(r['is_short']),
+                    "amount": float(r['amount'] or 0.0),
+                    "open_rate": float(r['open_rate'] or 0.0),
+                    "current_rate": float(r['open_rate'] or 0.0),
+                    "stake_amount": float(r['stake_amount'] or 0.0),
+                    "open_date": str(r['open_date']),
+                    "open_date_utc": str(r['open_date']),
+                    "enter_tag": r['enter_tag'] or "",
+                    "strategy": r['strategy'] or "",
+                    "leverage": float(r['leverage'] or 1.0),
+                    "stop_loss": float(r['stop_loss']) if r['stop_loss'] is not None else None,
+                    "stop_loss_pct": float(r['stop_loss_pct']) if r['stop_loss_pct'] is not None else None,
+                    "initial_stop_loss": float(r['initial_stop_loss']) if r['initial_stop_loss'] is not None else None,
+                    "initial_stop_loss_pct": float(r['initial_stop_loss_pct']) if r['initial_stop_loss_pct'] is not None else None,
+                    "max_rate": float(r['max_rate']) if r['max_rate'] is not None else float(r['open_rate'] or 0.0),
+                    "min_rate": float(r['min_rate']) if r['min_rate'] is not None else float(r['open_rate'] or 0.0),
+                    "profit_pct": 0.0,
+                    "profit_abs": 0.0,
+                    "current_profit_pct": 0.0,
+                    "current_profit_abs": 0.0,
+                    "realized_profit": float(r['realized_profit'] or 0.0),
+                    "open_order_id": open_order_id,
+                    "has_open_orders": bool(t_orders),
+                    "liquidation_price": float(r['liquidation_price']) if ('liquidation_price' in r.keys() and r['liquidation_price'] is not None) else None,
+                    "orders": t_orders
+                }
+                results.append(trade_dict)
+            logger.info(f"[SQLITE-FALLBACK] Successfully recovered {len(results)} active trade(s) from {target_db}.")
+            return results
+        except Exception as e:
+            logger.error(f"[SQLITE-FALLBACK] Failed to read active trades from SQLite ({target_db}): {e}")
+            return []
+
     def get_status(self):
         try:
             res = self._request("GET", "/api/v1/status")
             if res is not None and res.status_code == 200:
                 return res.json()
-            return []
+            logger.warning("[AI-SUPERVISOR] REST /api/v1/status unavailable. Triggering SQLite fallback...")
+            return self._get_status_from_sqlite()
         except Exception as e:
-            logger.error(f"Failed to fetch status: {e}")
-            return []
+            logger.error(f"Failed to fetch status: {e}. Triggering SQLite fallback...")
+            return self._get_status_from_sqlite()
 
     def get_trades(self, limit=50):
         try:
@@ -129,6 +264,12 @@ class FreqtradeClient:
             return {}
 
     def force_enter(self, pair: str, side: str, price: float, stake_amount: float, entry_tag: str):
+        if os.environ.get("EXECUTION_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+            logger.warning(
+                f"[EXECUTION_DISABLED] Order dispatch blocked for force_enter: "
+                f"{pair} ({side}) @ {price}, stake={stake_amount}, tag='{entry_tag}'"
+            )
+            return False, "EXECUTION_DISABLED: order dispatch blocked by configuration"
         payload = {
             "pair": pair,
             "side": side,
@@ -148,6 +289,12 @@ class FreqtradeClient:
             return False, str(e)
 
     def force_exit(self, trade_id: int, ordertype: str = "limit", amount: float | None = None, price: float | None = None):
+        if os.environ.get("EXECUTION_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+            logger.warning(
+                f"[EXECUTION_DISABLED] Order dispatch blocked for force_exit: "
+                f"trade #{trade_id} ({ordertype}, amount={amount}, price={price})"
+            )
+            return False, "EXECUTION_DISABLED: order dispatch blocked by configuration"
         payload = {
             "tradeid": str(trade_id),
             "ordertype": ordertype
@@ -184,14 +331,22 @@ class FreqtradeClient:
 
 class MarketScanner:
     """Scans Bybit Linear Futures for structural support rejection and breakout-retest maker opportunities."""
-    def __init__(self, pairs):
+    def __init__(self, pairs, config: Optional[Dict[str, Any]] = None):
         self.pairs = pairs
-        self.exchange = ccxt.bybit({
+        opts = {
             'enableRateLimit': True,
             'options': {
-                'defaultType': 'linear'
+                'defaultType': 'linear',
+                'adjustForTimeDifference': True,
+                'recvWindow': 10000
             }
-        })
+        }
+        if isinstance(config, dict):
+            ex_cfg = config.get("exchange", {})
+            if ex_cfg.get("key") and ex_cfg.get("secret"):
+                opts['apiKey'] = ex_cfg.get("key")
+                opts['secret'] = ex_cfg.get("secret")
+        self.exchange = ccxt.bybit(opts)
         self._candle_cache = {}  # In-memory cache: (pair, timeframe) -> (timestamp, df)
         self._cache_ttl = 45.0  # 45 seconds TTL to avoid redundant CCXT calls
 
@@ -306,7 +461,7 @@ class MarketScanner:
                 # Institutional Dual-Stage Dynamic Take Profit Targets (Config 8: TP1 1.0R, TP2 2.0R, Buffered BE -0.25R)
                 tp1 = round(limit_price + 1.0 * risk, dec)
                 tp2 = round(limit_price + 2.0 * risk, dec)
-                buffered_be = round(limit_price - 0.25 * risk, dec)
+                buffered_be = round(limit_price + 0.15 * risk, dec)
 
                 if rr_ratio >= 1.80:
                     return {
@@ -346,12 +501,13 @@ class MarketScanner:
         # =========================================================================
         # GATE 1: SENTIMENT GATE
         # =========================================================================
-        pair_sent = sent_state.get("pairs", {}).get(pair, {})
+        pairs_sent = sent_state.get("pairs", {})
+        pair_sent = pairs_sent.get(pair) or pairs_sent.get(f"{pair}:USDT") or pairs_sent.get(pair.split(":")[0]) or {}
         if not pair_sent:
             return None
 
         # Check explicit blackout veto
-        if pair_sent.get("blackout_active", False):
+        if pair_sent.get("blackout_active", False) or pair_sent.get("is_event_risk_blackout", False):
             logger.debug(f"[NEWS GATE 1 VETO] Blackout active for {pair}: {pair_sent.get('blackout_reason')}")
             return None
 
@@ -370,16 +526,17 @@ class MarketScanner:
             logger.debug(f"[NEWS GATE 1 VETO] Crisis keyword detected in headline for {pair}")
             return None
 
-        # Positive Sentiment Catalyst Trigger:
-        # Latest headline score >= +0.50 OR (pair average score >= +0.20 and regime == 'BULLISH_TAILWIND')
-        sentiment_pass = (headline_score >= 0.50) or (pair_score >= 0.20 and sentiment_regime == "BULLISH_TAILWIND")
+        # Positive Sentiment Catalyst Trigger (score >= 0.40 or bullish tailwind):
+        # Latest headline score >= +0.40 OR pair average score >= +0.40 OR (pair average score >= +0.20 and regime == 'BULLISH_TAILWIND')
+        sentiment_pass = (headline_score >= 0.40) or (pair_score >= 0.40) or (pair_score >= 0.20 and sentiment_regime == "BULLISH_TAILWIND")
         if not sentiment_pass:
             return None
 
         # =========================================================================
         # GATE 3: DERIVATIVES MICROSTRUCTURE GATE (Early check before heavy computation)
         # =========================================================================
-        pair_deriv = deriv_state.get("pairs", {}).get(pair, {})
+        deriv_dict = deriv_state.get("pairs", {})
+        pair_deriv = deriv_dict.get(pair) or deriv_dict.get(f"{pair}:USDT") or deriv_dict.get(pair.split(":")[0]) or {}
         funding_rate = float(pair_deriv.get("funding_rate_8h_pct", 0.0) or 0.0)
         squeeze_sig = pair_deriv.get("squeeze_signal", "NONE")
         deriv_regime = pair_deriv.get("derivatives_regime", "EQUILIBRIUM")
@@ -461,9 +618,9 @@ class MarketScanner:
             logger.debug(f"[NEWS GATE 2 VETO] Volatility compression not satisfied on {pair} (BBw={bb_w:.4f} > q40={q40_val:.4f} and 4H ADX={latest_4h_adx:.1f} >= 26.0)")
             return None
 
-        # 2. 1H RSI corridor: 50.0 <= RSI <= 65.0
-        if not (50.0 <= rsi_val <= 65.0):
-            logger.debug(f"[NEWS GATE 2 VETO] 1H RSI {rsi_val:.1f} outside corridor [50.0, 65.0] on {pair}")
+        # 2. 1H RSI corridor: 48.0 <= RSI <= 70.0
+        if not (48.0 <= rsi_val <= 70.0):
+            logger.debug(f"[NEWS GATE 2 VETO] 1H RSI {rsi_val:.1f} outside corridor [48.0, 70.0] on {pair}")
             return None
 
         # 3. 48h Resistance headroom >= 1.5%
@@ -472,15 +629,15 @@ class MarketScanner:
             logger.debug(f"[NEWS GATE 2 VETO] Resistance headroom {headroom*100:.2f}% < 1.5% on {pair}")
             return None
 
-        # 4. Volume shock: V >= 2.2 * SMA_20(V)
-        if v_mean <= 0 or v < 2.2 * v_mean:
-            logger.debug(f"[NEWS GATE 2 VETO] Volume shock failed on {pair}: {v:.1f} < 2.2 * {v_mean:.1f}")
+        # 4. Volume confirmation: V >= 1.5 * SMA_20(V)
+        if v_mean <= 0 or v < 1.5 * v_mean:
+            logger.debug(f"[NEWS GATE 2 VETO] Volume confirmation failed on {pair}: {v:.1f} < 1.5 * {v_mean:.1f}")
             return None
 
-        # 5. Thrust: (C - O) >= 1.4 * ATR_14
+        # 5. Thrust: (C - O) >= 0.75 * ATR_14
         thrust = c - o
-        if thrust < 1.4 * atr_val:
-            logger.debug(f"[NEWS GATE 2 VETO] Thrust failed on {pair}: (C - O)={thrust:.4f} < 1.4 * ATR={1.4 * atr_val:.4f}")
+        if thrust < 0.75 * atr_val:
+            logger.debug(f"[NEWS GATE 2 VETO] Thrust failed on {pair}: (C - O)={thrust:.4f} < 0.75 * ATR={0.75 * atr_val:.4f}")
             return None
 
         # =========================================================================
@@ -548,17 +705,23 @@ class MarketScanner:
         7. Dual-stage TP: TP1 = +1.0R (move SL to BE +0.15R), TP2 = +2.5R runner.
         8. Dedicated 0.50x stake scaling.
         """
-        # Safety checks: Event Risk Blackout
-        pair_sent = sent_state.get("pairs", {}).get(pair, {})
-        if pair_sent.get("blackout_active", False):
-            logger.debug(f"[EXPANSION VETO] Blackout active for {pair}: {pair_sent.get('blackout_reason')}")
+        # Safety checks: Event Risk Blackout & Macro Sentiment Gating
+        macro_sent = sent_state.get("macro_sentiment", {})
+        macro_blackout = bool(sent_state.get("macro_blackout_active", False) or macro_sent.get("macro_blackout_active", False))
+        macro_crash = bool(sent_state.get("macro_crash_alert", False) or macro_sent.get("macro_crash_alert", False))
+
+        pair_sent = sent_state.get("pairs", {}).get(pair) or sent_state.get("pairs", {}).get(f"{pair}:USDT") or sent_state.get("pairs", {}).get(pair.split(":")[0]) or {}
+        p_blackout = bool(pair_sent.get("blackout_active", False) or pair_sent.get("is_event_risk_blackout", False))
+        if p_blackout or macro_blackout:
+            logger.debug(f"[EXPANSION VETO] Blackout active for {pair}: {pair_sent.get('blackout_reason', 'Macro Blackout')}")
             return None
 
-        # Crisis sentiment check
+        # Directional sentiment gating flags
         hl_score = float(pair_sent.get("latest_headline_score", 0.0) or 0.0)
         sent_score = float(pair_sent.get("sentiment_score", 0.0) or 0.0)
-        if hl_score <= -0.40 or sent_score <= -0.40:
-            logger.debug(f"[EXPANSION VETO] Negative sentiment <= -0.40 for {pair}")
+        sentiment_long_vetoed = (hl_score <= -0.35 or sent_score <= -0.35 or macro_crash)
+        sentiment_short_vetoed = (hl_score >= 0.40 or sent_score >= 0.40)
+        if sentiment_long_vetoed and sentiment_short_vetoed:
             return None
 
         # Fetch candles
@@ -698,7 +861,8 @@ class MarketScanner:
             (headroom_long >= 0.014) and
             rising_floor and
             rsi_long_ok and
-            deriv_long_ok
+            deriv_long_ok and
+            not sentiment_long_vetoed
         )
 
         # Evaluate Short Opportunity
@@ -714,7 +878,8 @@ class MarketScanner:
             (headroom_short >= 0.014) and
             falling_ceiling and
             rsi_short_ok and
-            deriv_short_ok
+            deriv_short_ok and
+            not sentiment_short_vetoed
         )
 
         if not (is_long_valid or is_short_valid):
@@ -784,7 +949,12 @@ class MarketScanner:
 
 class AISupervisorDaemon:
     """Autonomous Orchestrator for Dual-Layer Model B Execution."""
-    def __init__(self, config_path: str = "user_data/config_futures.json"):
+    def __init__(self, config_path: Optional[str] = None, state_file_path: Optional[str] = None):
+        if config_path is None:
+            if Path("user_data/config_futures.live.json").exists():
+                config_path = "user_data/config_futures.live.json"
+            else:
+                config_path = "user_data/config_futures.json"
         self.config_path = Path(config_path)
         if not self.config_path.exists():
             raise FileNotFoundError(f"Config not found at {config_path}")
@@ -797,15 +967,17 @@ class AISupervisorDaemon:
         port = api_cfg.get("listen_port", 8080)
         user = api_cfg.get("username", "freqtrader")
         pw = api_cfg.get("password", "")
+        db_url = self.config.get("db_url", "sqlite:///user_data/tradesv3.live.sqlite")
+        db_path = db_url.replace("sqlite:///", "") if db_url.startswith("sqlite:///") else None
 
-        self.client = FreqtradeClient(f"http://{ip}:{port}", user, pw)
+        self.client = FreqtradeClient(f"http://{ip}:{port}", user, pw, db_path=db_path)
         self.pairs = self.config.get("exchange", {}).get("pair_whitelist", [
             "BTC/USDT:USDT",
             "ETH/USDT:USDT",
             "PAXG/USDT:USDT",
             "DOGE/USDT:USDT"
         ])
-        self.scanner = MarketScanner(self.pairs)
+        self.scanner = MarketScanner(self.pairs, config=self.config)
 
         self.normal_idle_threshold_hours = 18.0
         self.squeeze_idle_threshold_hours = 12.0
@@ -813,7 +985,18 @@ class AISupervisorDaemon:
         self.coiling_idle_threshold_hours = 1.0
         self.max_portfolio_slots = int(self.config.get('max_open_trades', 4))
         self.max_ai_slots = 1
-        
+        self.core_idle_hours = 0.0
+        # Legacy flag kept for config compatibility only: it no longer widens
+        # supervisor scope. Since the Point 4 hardening (2026-10-21), ALL supervisor
+        # order management is hard-scoped to AI trades via is_ai_trade() below.
+        self.manage_core_trades = bool(self.config.get('manage_core_trades', False))
+        self.execution_disabled = os.environ.get("EXECUTION_DISABLED", "").strip().lower() in ("1", "true", "yes")
+        if self.execution_disabled:
+            logger.warning(
+                "[EXECUTION_DISABLED] Supervisor order dispatch is DISABLED via environment. "
+                "Active monitoring, candidate radar, and state file updates will continue normally."
+            )
+
         # Cluster Diversification Guard (Max 1 position per cluster)
         self.clusters = {
             'major': ['BTC/USDT:USDT', 'ETH/USDT:USDT'],
@@ -823,8 +1006,23 @@ class AISupervisorDaemon:
         }
         
         self.running = True
-        self.state_file = Path("ai_supervisor_state.json")
+        self.state_file = Path(state_file_path) if state_file_path else Path("ai_supervisor_state.json")
         self.state = self.load_state()
+
+    @staticmethod
+    def is_ai_trade(trade) -> bool:
+        """Supervisor scope guard (Point 4 hardening, 2026-10-21).
+
+        Returns True ONLY when the trade's enter_tag starts with 'ai_'.
+        Every supervisor order-management path (Dual-TP force_exit, stale/TTL
+        pruning, emergency exits, the directional arbitrator, and
+        cancel_resting_order) must pass through this guard. Core-strategy
+        trades - any other enter_tag, or no enter_tag at all - are never
+        cancelled, force-exited, or otherwise managed by this supervisor.
+        """
+        if not isinstance(trade, dict):
+            return False
+        return str(trade.get('enter_tag') or '').startswith('ai_')
 
     def get_pair_cluster(self, pair: str) -> str:
         for c_key, c_pairs in self.clusters.items():
@@ -832,18 +1030,39 @@ class AISupervisorDaemon:
                 return c_key
         return 'alt'
 
-    def get_available_ai_slots(self, core_active_count: int, ai_active_count: int) -> int:
-        """Dedicated Multi-Slot Architecture:
+    def get_free_balance(self) -> float:
+        """Fetch available free collateral from Freqtrade REST client."""
+        try:
+            bal = self.client.get_balance()
+            if 'free' in bal:
+                return float(bal['free'])
+            for c in bal.get('currencies', []):
+                if c.get('currency') == self.config.get('stake_currency', 'USDT'):
+                    return float(c.get('free', 0.0))
+            return float(bal.get('total', 0.0))
+        except Exception as e:
+            logger.warning(f"Error fetching free balance: {e}")
+            return 0.0
+
+    def get_available_ai_slots(self, core_active_count: int, ai_active_count: int, core_idle_hours: float = 0.0) -> int:
+        """Dedicated Multi-Slot Architecture with Dynamic Multi-Cluster Concurrency:
         Total portfolio slots = 4.
         Quant Core is guaranteed up to 3 slots without any blocking.
-        AI Supervisor has 1 dedicated slot and can never exceed max_ai_slots (1).
+        AI Supervisor has 1 dedicated slot normally.
+        If Core engine is idle >= 12.0h and core_active_count == 0,
+        AI is permitted up to 2 slots across distinct clusters to prevent capital starvation.
         """
-        if (core_active_count + ai_active_count) < self.max_portfolio_slots and ai_active_count < self.max_ai_slots:
-            return 1
+        total_active = core_active_count + ai_active_count
+        if total_active >= self.max_portfolio_slots:
+            return 0
+
+        max_allowed_ai = 2 if (core_idle_hours >= 12.0 and core_active_count == 0) else self.max_ai_slots
+        if ai_active_count < max_allowed_ai:
+            return min(max_allowed_ai - ai_active_count, self.max_portfolio_slots - total_active)
         return 0
 
     def load_state(self):
-        default_state = {"last_scan_time": None, "ai_orders": [], "pruned_trades": [], "ai_positions": {}}
+        default_state = {"last_scan_time": None, "ai_orders": [], "pruned_trades": [], "ai_positions": {}, "failed_dispatches": []}
         if self.state_file.exists():
             try:
                 with open(self.state_file, 'r', encoding='utf-8') as f:
@@ -852,17 +1071,42 @@ class AISupervisorDaemon:
                         if k not in data:
                             data[k] = v
                     return data
-            except Exception:
-                pass
+            except Exception as e:
+                logger.error(f"Error reading state file {self.state_file}: {e}. Returning safe default state.")
         return default_state
 
     def get_sentiment_state(self) -> Dict[str, Any]:
-        """Reads real-time fundamental & news sentiment state from disk."""
-        sentiment_file = Path("user_data/data/sentiment_state.json")
+        """Reads real-time fundamental & news sentiment state from disk with staleness guard."""
+        custom_path = getattr(self, "_sentiment_file_path", None) or os.environ.get("FREQTRADE_SENTIMENT_FILE")
+        if custom_path:
+            sentiment_file = Path(custom_path)
+        else:
+            sentiment_file = Path("user_data/data/sentiment_state.json")
+            if not sentiment_file.exists():
+                sentiment_file = Path(__file__).resolve().parent / "user_data" / "data" / "sentiment_state.json"
         if sentiment_file.exists():
             try:
                 with open(sentiment_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                lu_val = data.get("last_updated")
+                if not lu_val:
+                    logger.warning("Sentiment state has no last_updated timestamp. Treating as stale.")
+                    return {}
+                try:
+                    if isinstance(lu_val, (int, float)):
+                        lu_dt = datetime.fromtimestamp(lu_val, tz=timezone.utc)
+                    else:
+                        lu_dt = datetime.fromisoformat(str(lu_val).replace("Z", "+00:00"))
+                    if lu_dt.tzinfo is None:
+                        lu_dt = lu_dt.replace(tzinfo=timezone.utc)
+                    age_sec = (datetime.now(timezone.utc) - lu_dt).total_seconds()
+                    if age_sec > 7200 or age_sec < -300:
+                        logger.warning(f"Sentiment state on disk is stale ({age_sec/3600:.2f}h old). Ignoring stale sentiment.")
+                        return {}
+                except Exception as pe:
+                    logger.warning(f"Unparseable sentiment last_updated '{lu_val}': {pe}. Treating as stale.")
+                    return {}
+                return data
             except Exception as e:
                 logger.warning(f"Could not read sentiment_state.json: {e}")
         return {}
@@ -870,6 +1114,8 @@ class AISupervisorDaemon:
     def get_derivatives_state(self) -> Dict[str, Any]:
         """Reads real-time Bybit futures derivatives & open interest state from disk."""
         deriv_file = Path("user_data/data/derivatives_state.json")
+        if not deriv_file.exists():
+            deriv_file = Path(__file__).resolve().parent / "user_data" / "data" / "derivatives_state.json"
         if deriv_file.exists():
             try:
                 with open(deriv_file, "r", encoding="utf-8") as f:
@@ -880,8 +1126,30 @@ class AISupervisorDaemon:
 
     def save_state(self):
         try:
-            with open(self.state_file, 'w', encoding='utf-8') as f:
+            # Memory boundary hygiene: cap history to latest 200 items to prevent JSON bloat
+            if isinstance(self.state.get("ai_orders"), list) and len(self.state["ai_orders"]) > 200:
+                self.state["ai_orders"] = self.state["ai_orders"][-200:]
+            if isinstance(self.state.get("failed_dispatches"), list) and len(self.state["failed_dispatches"]) > 200:
+                self.state["failed_dispatches"] = self.state["failed_dispatches"][-200:]
+
+            tmp_file = self.state_file.with_suffix(".tmp")
+            with open(tmp_file, 'w', encoding='utf-8') as f:
                 json.dump(self.state, f, indent=2, default=str)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.replace(tmp_file, self.state_file)
+            except OSError:
+                # Docker bind-mount safety: single file bind mounts cannot be replaced/renamed across inode
+                with open(self.state_file, 'w', encoding='utf-8') as f:
+                    json.dump(self.state, f, indent=2, default=str)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    if tmp_file.exists():
+                        tmp_file.unlink()
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"Failed to save state: {e}")
 
@@ -890,13 +1158,27 @@ class AISupervisorDaemon:
         Liquidates 50% size at TP1 (+1.0R), moves stop to Buffered BE (-0.25R) to absorb retest noise,
         and targets TP2 (+2.0R) for remaining 50% size.
         """
+        if self.execution_disabled:
+            return
+
         if "ai_positions" not in self.state:
             self.state["ai_positions"] = {}
 
         open_trades = self.client.get_status()
-        active_ai_trades = [t for t in open_trades if "ai_" in t.get('enter_tag', '') and float(t.get('amount') or 0.0) > 0]
+        filled_trades = [t for t in open_trades if float(t.get('amount') or 0.0) > 0]
+        # Point 4 hardening: Dual-TP exits are scoped strictly to AI trades,
+        # unconditionally (the old manage_core_trades flag could re-widen this).
+        active_supervised_trades = []
+        for t in filled_trades:
+            if self.is_ai_trade(t):
+                active_supervised_trades.append(t)
+            else:
+                logger.info(
+                    f"[SCOPE-GUARD] Dual-TP skips non-AI trade #{t.get('trade_id')} "
+                    f"({t.get('pair')}, enter_tag={t.get('enter_tag')!r})"
+                )
 
-        for trade in active_ai_trades:
+        for trade in active_supervised_trades:
             trade_id = trade.get('trade_id')
             pair = trade.get('pair')
             current_rate = float(trade.get('current_rate') or 0.0)
@@ -929,26 +1211,36 @@ class AISupervisorDaemon:
                 if matched_order and "risk" in matched_order and matched_order["risk"] is not None:
                     risk = float(matched_order["risk"])
                 else:
-                    risk_pct = 0.007 if (is_paxg and is_expansion) else (0.015 if (is_news or is_expansion) else (0.0747 if "DOGE" in pair else 0.020))
-                    risk = round(open_rate * risk_pct, dec)
+                    # Dynamically calculate risk based on 1H ATR to ensure realistic volatility-scaled barriers
+                    try:
+                        df_1h = self.scanner.fetch_candles(pair, '1h', limit=30)
+                        if not df_1h.empty and len(df_1h) >= 15:
+                            atr_val = float(ta.ATR(df_1h, timeperiod=14).iloc[-2])
+                            risk = max(round(1.2 * atr_val, dec), round(open_rate * 0.012, dec))
+                        else:
+                            risk_pct = 0.007 if (is_paxg and is_expansion) else (0.015 if (is_news or is_expansion) else (0.0747 if "DOGE" in pair else 0.020))
+                            risk = round(open_rate * risk_pct, dec)
+                    except Exception:
+                        risk_pct = 0.007 if (is_paxg and is_expansion) else (0.015 if (is_news or is_expansion) else (0.0747 if "DOGE" in pair else 0.020))
+                        risk = round(open_rate * risk_pct, dec)
 
-                runner_r = 2.2 if is_expansion else 2.0
-                tp1_r = 0.8 if is_expansion else 1.0
-                be_r = 0.15 if (is_news or is_expansion) else -0.25
+                # Direct Tactical Alignment with Dashboard & User Targets:
+                # TP 1: +10.5% ROE (+3.5% spot on 3x) -> Liquidates 50%
+                # TP 2: +18.0% ROE (+6.0% spot on 3x) -> Liquidates remaining 50%
+                # Buffered BE: +0.5% ROE (+0.167% spot on 3x) -> Capital protection lock
+                lev = float(trade.get("leverage") or (6.0 if pair and "BTC" in pair else 3.0))
+                tp1_spot = 0.105 / lev
+                tp2_spot = 0.180 / lev
+                be_spot = 0.005 / lev
 
-                if matched_order and matched_order.get("buffered_be") is not None:
-                    buffered_be = float(matched_order["buffered_be"])
-                    tp1_target = float(matched_order.get("tp1", round((open_rate - tp1_r * risk) if is_short else (open_rate + tp1_r * risk), dec)))
-                    tp2_target = float(matched_order.get("tp2", round((open_rate - runner_r * risk) if is_short else (open_rate + runner_r * risk), dec)))
+                if is_short:
+                    tp1_target = round(open_rate * (1.0 - tp1_spot), dec)
+                    tp2_target = round(open_rate * (1.0 - tp2_spot), dec)
+                    buffered_be = round(open_rate * (1.0 - be_spot), dec)
                 else:
-                    if is_short:
-                        tp1_target = round(open_rate - tp1_r * risk, dec)
-                        tp2_target = round(open_rate - runner_r * risk, dec)
-                        buffered_be = round(open_rate - be_r * risk, dec)
-                    else:
-                        tp1_target = round(open_rate + tp1_r * risk, dec)
-                        tp2_target = round(open_rate + runner_r * risk, dec)
-                        buffered_be = round(open_rate + be_r * risk, dec)
+                    tp1_target = round(open_rate * (1.0 + tp1_spot), dec)
+                    tp2_target = round(open_rate * (1.0 + tp2_spot), dec)
+                    buffered_be = round(open_rate * (1.0 + be_spot), dec)
 
                 self.state["ai_positions"][pos_key] = {
                     "trade_id": trade_id,
@@ -967,10 +1259,12 @@ class AISupervisorDaemon:
                     "be_executed": False
                 }
                 self.save_state()
+                tp1_r_val = round((tp1_spot * open_rate) / risk, 2) if risk > 0 else 1.0
+                tp2_r_val = round((tp2_spot * open_rate) / risk, 2) if risk > 0 else 2.0
                 logger.info(
                     f"REGISTERED DUAL-TP TARGETS for Trade #{trade_id} ({pair}, side={'SHORT' if is_short else 'LONG'}): "
-                    f"Entry={open_rate}, Risk={risk}, TP1={tp1_target} ({tp1_r}R), "
-                    f"TP2={tp2_target} ({runner_r}R), Buffered BE={buffered_be}"
+                    f"Entry={open_rate}, Risk={risk}, TP1={tp1_target} ({tp1_r_val}R), "
+                    f"TP2={tp2_target} ({tp2_r_val}R), Buffered BE={buffered_be}"
                 )
 
             pos = self.state["ai_positions"][pos_key]
@@ -984,10 +1278,23 @@ class AISupervisorDaemon:
             tp2_hit = (current_rate <= pos["tp2_target"]) if is_pos_short else (current_rate >= pos["tp2_target"])
             be_hit = (current_rate >= pos["buffered_be"]) if is_pos_short else (current_rate <= pos["buffered_be"])
 
-            # Stage 1: Liquidate 50% at TP1 (+1.0R)
+            # Stage 1: Liquidate 50% at TP1 (+10.5% ROE)
             if not pos.get("tp1_executed") and tp1_hit:
-                raw_half = round(pos["initial_amount"] * 0.50, 1 if "DOGE" in pair else 4)
-                scale_out_amt = min(raw_half, amount)
+                raw_half = pos["initial_amount"] * 0.50
+                # Bybit Linear Futures exact step size truncation across all 8 whitelist pairs
+                if any(k in pair for k in ("BTC", "PAXG")):
+                    scale_out_amt = round(int(raw_half / 0.001) * 0.001, 3)
+                elif any(k in pair for k in ("ETH", "HYPE")):
+                    scale_out_amt = round(int(raw_half / 0.01) * 0.01, 2)
+                elif any(k in pair for k in ("SOL", "LINK")):
+                    scale_out_amt = round(int(raw_half / 0.1) * 0.1, 1)
+                elif any(k in pair for k in ("ADA", "DOGE")):
+                    scale_out_amt = round(float(int(raw_half)), 0)
+                else:
+                    scale_out_amt = round(raw_half, 2)
+                if scale_out_amt <= 0.0:
+                    scale_out_amt = amount
+                scale_out_amt = min(scale_out_amt, amount)
                 logger.info(
                     f"DYNAMIC DUAL-TP: TP1 (+1.0R) REACHED for Trade #{trade_id} ({pair})! "
                     f"Current price {current_rate} (Target {pos['tp1_target']}). Liquidating 50% ({scale_out_amt})."
@@ -1043,11 +1350,23 @@ class AISupervisorDaemon:
 
     def inspect_stale_positions(self):
         """Active Early Pruning: cut underwater positions at 18-24h instead of waiting for 36h stale stop."""
+        if self.execution_disabled:
+            return
+
         open_trades = self.client.get_status()
         now = datetime.now(timezone.utc)
         
         for trade in open_trades:
             trade_id = trade.get('trade_id')
+            entry_tag = str(trade.get('enter_tag') or '')
+            if not self.is_ai_trade(trade):
+                # Point 4 hardening: stale/TTL pruning and emergency exits are
+                # scoped strictly to AI trades, unconditionally.
+                logger.info(
+                    f"[SCOPE-GUARD] Stale/prune inspection skips non-AI trade #{trade_id} "
+                    f"({trade.get('pair')}, enter_tag={entry_tag!r})"
+                )
+                continue
             pair = trade.get('pair')
             open_date_str = trade.get('open_date')
             leverage = float(trade.get('leverage') or (7.0 if pair and 'BTC' in pair else 3.0))
@@ -1108,9 +1427,65 @@ class AISupervisorDaemon:
                     continue
 
             # Synchronized Adaptive Stale Pruning Engine (Config 08) & News / Expansion Lifecycle Gates
+            # Scope B: News-Driven Emergency Invalidation for Open Positions (Bidirectional):
+            # If an open Long position is hit by an Event Risk Blackout, acute negative news shock (pair_score < -0.50), or macro blackout/crash,
+            # OR an open Short position is hit by an Event Risk Blackout, macro blackout, or acute positive catalyst pump (pair_score > 0.40),
+            # execute rapid emergency exit (news_emergency_invalidation).
+            news_emergency_exit = False
+            news_emergency_reason = ""
+            if not is_unfilled:
+                is_trade_short = trade.get('is_short', False)
+                sent_state = self.get_sentiment_state()
+                macro_sent = sent_state.get("macro_sentiment", {})
+                macro_blackout = bool(sent_state.get("macro_blackout_active", False) or macro_sent.get("macro_blackout_active", False))
+                macro_crash = bool(sent_state.get("macro_crash_alert", False) or macro_sent.get("macro_crash_alert", False))
+                p_info = sent_state.get("pairs", {}).get(pair) or sent_state.get("pairs", {}).get(f"{pair}:USDT") or sent_state.get("pairs", {}).get(pair.split(":")[0]) or {}
+                p_blackout = bool(p_info.get("blackout_active", False) or p_info.get("is_event_risk_blackout", False))
+                p_score = float(p_info.get("sentiment_score", 0.0) or 0.0)
+
+                if not is_trade_short:
+                    has_threat = p_blackout or (p_score < -0.50) or macro_blackout or macro_crash
+                    if has_threat:
+                        # Dual Concurrence: Never panic dump if position is in profit or healthy.
+                        # Require confirmation of market breakdown (leveraged loss <= -3.0% ROE)
+                        if leveraged_profit_pct <= -3.0:
+                            news_emergency_exit = True
+                            news_emergency_reason = (
+                                "Macro Blackout Active" if macro_blackout else (
+                                    "Macro Crash Alert Active" if macro_crash else (
+                                        f"Event Risk Blackout ({p_info.get('blackout_reason', 'N/A')})"
+                                        if p_blackout else f"Acute Negative News Shock (score={p_score:.3f} < -0.50)"
+                                    )
+                                )
+                            ) + f" [Confirmed by price breakdown {leveraged_profit_pct:.2f}% ROE]"
+                else:
+                    has_threat = p_blackout or (p_score > 0.40) or macro_blackout
+                    if has_threat:
+                        # Dual Concurrence for Shorts: require adverse price pump (leveraged loss <= -3.0% ROE)
+                        if leveraged_profit_pct <= -3.0:
+                            news_emergency_exit = True
+                            news_emergency_reason = (
+                                "Macro Blackout Active" if macro_blackout else (
+                                    f"Event Risk Blackout ({p_info.get('blackout_reason', 'N/A')})"
+                                    if p_blackout else f"Acute Positive Catalyst Shock (score={p_score:.3f} > 0.40)"
+                                )
+                            ) + f" [Confirmed by adverse pump {leveraged_profit_pct:.2f}% ROE]"
+
+                if news_emergency_exit:
+                    pos_type = "Short" if is_trade_short else "Long"
+                    logger.warning(
+                        f"[NEWS EMERGENCY INVALIDATION] Open {pos_type} position Trade #{trade_id} ({pair}) hit by acute news event: {news_emergency_reason}. "
+                        f"Triggering immediate emergency exit!"
+                    )
+
+            # Universal Holding Immunity (PRD Pilar 2):
+            # If current leveraged profit is >= +3.5% ROE, ALL time-decay pruning limits are bypassed
+            # to protect profitable runner trends (does not bypass news emergency exit)!
+            if leveraged_profit_pct >= 3.5:
+                stale_trigger = False
             # 0A. News Catalyst Invalidation & Stagnation Cutoff:
             #     >= 6.0h at spot <= -0.80% (Rapid Invalidation) OR >= 12.0h at spot < +0.50% (Stagnation Cutoff)
-            if "news_catalyst" in entry_tag:
+            elif "news_catalyst" in entry_tag:
                 stale_trigger = (duration_h >= 6.0 and spot_profit_pct <= -0.80) or (duration_h >= 12.0 and spot_profit_pct < 0.50)
             # 0B. Pre-Breakout Range Expansion Engine (Pareto Config B):
             #     Rapid invalidation at 4.0h if spot <= -0.60%, timeout at 16.0h
@@ -1121,24 +1496,38 @@ class AISupervisorDaemon:
                 stale_trigger = (duration_h >= 8.0 and spot_profit_pct <= -1.0)
             # 2. HYPE Specialization: Wide leeway due to 122% annualized volatility
             elif "HYPE" in pair:
-                stale_trigger = (duration_h >= 48.0 and spot_profit_pct <= -4.0)
+                stale_trigger = (duration_h >= 72.0 and spot_profit_pct <= -5.0)
             # 3. General Pairs Adaptive Stale Prune (BTC, ETH, SOL, ADA, DOGE, LINK):
             #    >= 18h at <= -2.5% spot (-7.5% lev at 3x), or >= 24h at <= -2.0% spot (-6.0% lev at 3x)
             else:
                 stale_trigger = (duration_h >= 18.0 and spot_profit_pct <= -2.5) or (duration_h >= 24.0 and spot_profit_pct <= -2.0)
 
-            if not is_unfilled and stale_trigger:
-                if trade_id not in self.state["pruned_trades"]:
+            if not is_unfilled and (stale_trigger or news_emergency_exit):
+                should_exit = news_emergency_exit or (trade_id not in self.state["pruned_trades"])
+                if should_exit:
                     prune_label = (
-                        "NEWS CATALYST INVALIDATION/STAGNATION" if "news_catalyst" in entry_tag else (
-                            "PRE-BREAKOUT EXPANSION INVALIDATION/TIMEOUT" if "prebreakout_expansion" in entry_tag else "PRUNING"
+                        "NEWS EMERGENCY INVALIDATION" if news_emergency_exit else (
+                            "NEWS CATALYST INVALIDATION/STAGNATION" if "news_catalyst" in entry_tag else (
+                                "PRE-BREAKOUT EXPANSION INVALIDATION/TIMEOUT" if "prebreakout_expansion" in entry_tag else "PRUNING"
+                            )
                         )
                     )
                     logger.warning(
                         f"{prune_label} TRIGGERED for Trade #{trade_id} ({pair}, tag={entry_tag}): "
                         f"Duration={duration_h:.1f}h, Floating Spot PnL={spot_profit_pct:.2f}% (Lev PnL={leveraged_profit_pct:.2f}%). "
-                        f"Executing early exit to preserve capital."
+                        f"Executing exit to preserve capital."
                     )
+                    # For emergency exits, ensure any resting open orders are cancelled first so force_exit is not blocked by Freqtrade
+                    if news_emergency_exit:
+                        has_open = (
+                            bool(trade.get('has_open_orders', False)) or
+                            bool(trade.get('open_order_id')) or
+                            any(o.get('status') == 'open' for o in trade.get('orders', []))
+                        )
+                        if has_open:
+                            logger.info(f"Cancelling active open order for trade #{trade_id} prior to emergency exit.")
+                            self.client.cancel_open_order(trade_id)
+
                     # Use market order for reliable exit during adverse price action, fallback to limit
                     success, resp = self.client.force_exit(trade_id, ordertype="market")
                     if not success:
@@ -1146,7 +1535,180 @@ class AISupervisorDaemon:
                     if success:
                         self.state["pruned_trades"].append(trade_id)
                         self.save_state()
-                        logger.info(f"Trade #{trade_id} successfully pruned.")
+                        logger.info(f"Trade #{trade_id} successfully exited via {prune_label}.")
+
+    def arbitrate_directional_orders(self):
+        """
+        Dynamic Long vs Short Arbitrator, Directional Quota Enforcer & Instant Stale Order Invalidator:
+        1. Monitors BTC 1H momentum and trend structure via CCXT.
+        2. If Macro Bear Breakdown triggers (BTC 1h Close < EMA50 and RSI < 44.0):
+           - Instantly cancels any resting unfilled LONG limit orders to eliminate falling knife traps.
+        3. If Macro Bull Expansion triggers (BTC 1h Close > EMA50 and RSI > 56.0):
+           - Instantly cancels any resting unfilled SHORT limit orders to prevent short squeezes.
+        4. Directional Quota Enforcement (PRD Pilar 6):
+           - Enforces dedicated BTC anchor slot and max 3 concurrent Altcoin Longs.
+           - If 3 Altcoin Longs are active, cancels any resting unfilled Altcoin LONG limit orders.
+           - If 1 BTC Long is active, cancels any resting unfilled BTC LONG limit orders.
+           - If 3 Short positions are active, cancels any resting unfilled SHORT limit orders.
+        """
+        if self.execution_disabled:
+            return
+
+        try:
+            open_trades = self.client.get_status()
+            if not open_trades:
+                return
+
+            # BTC Macro Trend Indicators (computed gracefully without blocking news cancellation)
+            is_macro_bear = False
+            is_macro_bull = False
+            btc_close, btc_ema50, btc_rsi = 0.0, 0.0, 50.0
+            try:
+                df_btc = self.scanner.fetch_candles("BTC/USDT:USDT", "1h", limit=60)
+                if not df_btc.empty and len(df_btc) >= 50:
+                    btc_close = float(df_btc.iloc[-1]['close'])
+                    ema50_series = ta.EMA(df_btc, timeperiod=50)
+                    rsi_series = ta.RSI(df_btc, timeperiod=14)
+                    btc_ema50 = float(ema50_series.iloc[-1])
+                    btc_rsi = float(rsi_series.iloc[-1])
+                    is_macro_bear = (btc_close < btc_ema50) and (btc_rsi < 44.0)
+                    is_macro_bull = (btc_close > btc_ema50) and (btc_rsi > 56.0)
+            except Exception as btc_err:
+                logger.warning(f"Could not compute BTC macro trend indicators: {btc_err}")
+            
+            # Directional Quota Counters (filled active trades)
+            active_filled_trades = [t for t in open_trades if float(t.get('amount') or 0.0) > 0.0]
+            alt_long_count = sum(1 for t in active_filled_trades if not t.get('is_short', False) and 'BTC' not in (t.get('pair') or ''))
+            btc_long_count = sum(1 for t in active_filled_trades if not t.get('is_short', False) and 'BTC' in (t.get('pair') or ''))
+            short_count = sum(1 for t in active_filled_trades if t.get('is_short', False))
+
+            # Maintain dynamic quota counters including both filled positions AND retained resting orders
+            retained_alt_longs = alt_long_count
+            retained_btc_longs = btc_long_count
+            retained_shorts = short_count
+
+            # Fetch real-time fundamental sentiment state for news-driven resting order invalidation (Scope B)
+            sent_state = self.get_sentiment_state()
+            macro_sent = sent_state.get("macro_sentiment", {})
+            macro_blackout = bool(sent_state.get("macro_blackout_active", False) or macro_sent.get("macro_blackout_active", False))
+            macro_crash = bool(sent_state.get("macro_crash_alert", False) or macro_sent.get("macro_crash_alert", False))
+            pairs_sent = sent_state.get("pairs", {})
+
+            for trade in open_trades:
+                trade_id = trade.get('trade_id')
+                pair = trade.get('pair') or ''
+                if not self.is_ai_trade(trade):
+                    # Point 4 hardening: the arbitrator (news veto, BTC macro
+                    # veto, directional quotas) must never cancel or otherwise
+                    # manage core-strategy resting orders - AI trades only.
+                    logger.info(
+                        f"[SCOPE-GUARD] Arbitrator skips non-AI trade #{trade_id} "
+                        f"({pair}, enter_tag={trade.get('enter_tag')!r})"
+                    )
+                    continue
+                is_unfilled = float(trade.get('amount') or 0.0) == 0.0
+                has_open_order = (
+                    is_unfilled or
+                    bool(trade.get('has_open_orders', False)) or
+                    bool(trade.get('open_order_id')) or
+                    any(o.get('status') == 'open' for o in trade.get('orders', []))
+                )
+                is_short = trade.get('is_short', False)
+
+                # News-Driven Resting Order Veto & Cancellation Gate (Scope B - Bidirectional):
+                # If pair has active Event Risk Blackout or macro blackout alert, cancel any resting unfilled LONG/SHORT order!
+                # If negative news shock (score < -0.35) or macro crash, cancel resting unfilled LONG orders.
+                # If positive news shock (score >= 0.40), cancel resting unfilled SHORT orders.
+                if has_open_order:
+                    p_info = pairs_sent.get(pair) or pairs_sent.get(f"{pair}:USDT") or pairs_sent.get(pair.split(":")[0]) or {}
+                    p_blackout = bool(p_info.get("blackout_active", False) or p_info.get("is_event_risk_blackout", False))
+                    p_score = float(p_info.get("sentiment_score", 0.0) or 0.0)
+
+                    if not is_short:
+                        if p_blackout or p_score < -0.35 or macro_blackout or macro_crash:
+                            reason = (
+                                f"Asset Event Risk Blackout ({p_info.get('blackout_reason', 'N/A')})" if p_blackout else (
+                                    f"Severe Negative News Shock (score={p_score:.3f} < -0.35)" if p_score < -0.35 else (
+                                        "Macro Crash Alert Active" if macro_crash else "Macro Blackout Active"
+                                    )
+                                )
+                            )
+                            logger.warning(
+                                f"[DIRECTIONAL-ARBITRATOR] News Veto triggered ({reason}). "
+                                f"Immediately cancelling resting unfilled LONG order #{trade_id} ({pair})!"
+                            )
+                            self.client.cancel_open_order(trade_id)
+                            continue
+                    else:
+                        if p_blackout or p_score >= 0.40 or macro_blackout:
+                            reason = (
+                                f"Asset Event Risk Blackout ({p_info.get('blackout_reason', 'N/A')})" if p_blackout else (
+                                    f"Positive News Catalyst Shock (score={p_score:.3f} >= 0.40)" if p_score >= 0.40 else "Macro Blackout Active"
+                                )
+                            )
+                            logger.warning(
+                                f"[DIRECTIONAL-ARBITRATOR] News Veto triggered ({reason}). "
+                                f"Immediately cancelling resting unfilled SHORT order #{trade_id} ({pair})!"
+                            )
+                            self.client.cancel_open_order(trade_id)
+                            continue
+
+                if is_unfilled:
+
+                    # Directional Quota Invalidation (PRD Pillar 6: Dedicated BTC Anchor Slot + Max 2 Altcoin Longs)
+                    if not is_short:
+                        if 'BTC' in pair:
+                            if retained_btc_longs >= 1:
+                                logger.warning(
+                                    f"[DIRECTIONAL-ARBITRATOR] BTC Dedicated Anchor Slot occupied ({retained_btc_longs}/1). "
+                                    f"Cancelling duplicate resting unfilled BTC LONG order #{trade_id}."
+                                )
+                                self.client.cancel_open_order(trade_id)
+                                continue
+                            else:
+                                retained_btc_longs += 1
+                        else:
+                            if retained_alt_longs >= 2:
+                                logger.warning(
+                                    f"[DIRECTIONAL-ARBITRATOR] Max Altcoin Long Quota reached ({retained_alt_longs}/2). "
+                                    f"Cancelling resting unfilled Altcoin LONG order #{trade_id} ({pair})."
+                                )
+                                self.client.cancel_open_order(trade_id)
+                                continue
+                            else:
+                                retained_alt_longs += 1
+                    else:
+                        if retained_shorts >= 2:
+                            logger.warning(
+                                f"[DIRECTIONAL-ARBITRATOR] Max Short Quota reached ({retained_shorts}/2). "
+                                f"Cancelling resting unfilled SHORT order #{trade_id} ({pair})."
+                            )
+                            self.client.cancel_open_order(trade_id)
+                            continue
+                        else:
+                            # Retain order and increment tracker
+                            retained_shorts += 1
+
+                    # Macro Trend Breakdown / Bull Expansion Invalidation
+                    if is_macro_bear and not is_short:
+                        logger.warning(
+                            f"[DIRECTIONAL-ARBITRATOR] Macro Bear Breakdown active (BTC Close={btc_close:.1f} < EMA50={btc_ema50:.1f}, "
+                            f"RSI={btc_rsi:.1f} < 44.0). Cancelling stale resting LONG order #{trade_id} ({pair}) to prevent falling knife trap."
+                        )
+                        self.client.cancel_open_order(trade_id)
+                        if 'BTC' in pair:
+                            retained_btc_longs = max(btc_long_count, retained_btc_longs - 1)
+                        else:
+                            retained_alt_longs = max(alt_long_count, retained_alt_longs - 1)
+                    elif is_macro_bull and is_short:
+                        logger.warning(
+                            f"[DIRECTIONAL-ARBITRATOR] Macro Bull Expansion active (BTC Close={btc_close:.1f} > EMA50={btc_ema50:.1f}, "
+                            f"RSI={btc_rsi:.1f} > 56.0). Cancelling stale resting SHORT order #{trade_id} ({pair}) to prevent short squeeze."
+                        )
+                        self.client.cancel_open_order(trade_id)
+                        retained_shorts = max(short_count, retained_shorts - 1)
+        except Exception as e:
+            logger.error(f"Error in arbitrate_directional_orders: {e}")
 
     def run_cycle(self):
         """Single monitoring and opportunistic execution cycle with Dynamic Waterfall Multi-Slot Takeover."""
@@ -1158,14 +1720,17 @@ class AISupervisorDaemon:
         # 2. Active position inspection & stale loss pruning
         self.inspect_stale_positions()
 
-        # 2. Check current open trades and slot availability
+        # 3. Dynamic Long vs Short Arbitrator & Instant Stale Order Invalidator
+        self.arbitrate_directional_orders()
+
+        # 4. Check current open trades and slot availability
         open_trades = self.client.get_status()
         active_count = len(open_trades)
         max_total = self.max_portfolio_slots
         logger.info(f"Active trades in system: {active_count} / {max_total}")
 
-        # Count active AI trades and Core trades
-        ai_active_count = sum(1 for t in open_trades if "ai_" in t.get('enter_tag', ''))
+        # Count active AI trades and Core trades (strict prefix matching)
+        ai_active_count = sum(1 for t in open_trades if str(t.get('enter_tag') or '').startswith('ai_'))
         core_active_count = active_count - ai_active_count
 
         # Identify occupied pairs and clusters
@@ -1175,23 +1740,15 @@ class AISupervisorDaemon:
         unfilled_ai_trades = []
         for t in open_trades:
             p = t.get('pair')
+            tag = str(t.get('enter_tag') or '')
             if p:
                 occupied_pairs.add(p)
                 c_name = self.get_pair_cluster(p)
                 occupied_clusters.add(c_name)
-                if "ai_" in t.get('enter_tag', ''):
+                if tag.startswith('ai_'):
                     ai_occupied_clusters.add(c_name)
-            if float(t.get('amount') or 0.0) == 0.0 and "ai_" in t.get('enter_tag', ''):
+            if float(t.get('amount') or 0.0) == 0.0 and tag.startswith('ai_'):
                 unfilled_ai_trades.append(t)
-
-        slots_to_fill = self.get_available_ai_slots(core_active_count, ai_active_count)
-        logger.info(
-            f"Dynamic Slot Breakdown: Core Active={core_active_count}, AI Active={ai_active_count}, "
-            f"Slots Available for AI={slots_to_fill} / {max_total}. Occupied Clusters: {list(occupied_clusters) or 'None'}"
-        )
-
-        if slots_to_fill <= 0:
-            logger.info("Dynamic Slot Breakdown: AI slots currently full. Market scanning continues to maintain fresh candidate radar.")
 
         # 3. Calculate system idle duration
         now = datetime.now(timezone.utc)
@@ -1215,11 +1772,21 @@ class AISupervisorDaemon:
             idle_h = 999.0
         else:
             idle_h = (now - last_event_time).total_seconds() / 3600.0
+        self.core_idle_hours = idle_h
 
         logger.info(
             f"Core Engine Idle Duration: {idle_h:.1f} hours "
             f"(Coiling Gate: {self.coiling_idle_threshold_hours}h | Breakout Gate: {self.breakout_idle_threshold_hours}h | Squeeze Gate: {self.squeeze_idle_threshold_hours}h | Normal Gate: {self.normal_idle_threshold_hours}h)"
         )
+
+        slots_to_fill = self.get_available_ai_slots(core_active_count, ai_active_count, idle_h)
+        logger.info(
+            f"Dynamic Slot Breakdown: Core Active={core_active_count}, AI Active={ai_active_count}, "
+            f"Slots Available for AI={slots_to_fill} / {max_total}. Occupied Clusters: {list(occupied_clusters) or 'None'}"
+        )
+
+        if slots_to_fill <= 0:
+            logger.info("Dynamic Slot Breakdown: AI slots currently full. Market scanning continues to maintain fresh candidate radar.")
 
         # 4. Check Opportunistic Entry Eligibility
         min_required_idle = min(self.normal_idle_threshold_hours, self.squeeze_idle_threshold_hours, self.breakout_idle_threshold_hours, self.coiling_idle_threshold_hours)
@@ -1277,11 +1844,24 @@ class AISupervisorDaemon:
                 if c_name in occupied_clusters:
                     continue
 
-                # Event Risk Blackout Gate: check if news sentiment layer flagged a critical event risk
-                pair_sent = sent_state.get("pairs", {}).get(pair, {})
-                if pair_sent.get("blackout_active"):
+                # Event Risk Blackout & Negative News Gating: check if news sentiment layer flagged risk
+                pair_sent = sent_state.get("pairs", {}).get(pair) or sent_state.get("pairs", {}).get(f"{pair}:USDT") or sent_state.get("pairs", {}).get(pair.split(":")[0]) or {}
+                p_blackout = bool(pair_sent.get("blackout_active", False) or pair_sent.get("is_event_risk_blackout", False))
+                p_score = float(pair_sent.get("sentiment_score", 0.0) or 0.0)
+                macro_sent = sent_state.get("macro_sentiment", {})
+                macro_blackout = bool(sent_state.get("macro_blackout_active", False) or macro_sent.get("macro_blackout_active", False))
+                macro_crash = bool(sent_state.get("macro_crash_alert", False) or macro_sent.get("macro_crash_alert", False))
+
+                if p_blackout or p_score < -0.35 or macro_blackout or macro_crash:
+                    reason = (
+                        f"Asset Event Risk Blackout ({pair_sent.get('blackout_reason', 'N/A')})" if p_blackout else (
+                            f"Negative News Shock (score={p_score:.3f} < -0.35)" if p_score < -0.35 else (
+                                "Macro Crash Alert Active" if macro_crash else "Macro Blackout Active"
+                            )
+                        )
+                    )
                     logger.warning(
-                        f"EVENT RISK BLACKOUT ACTIVE for {pair}: {pair_sent.get('blackout_reason')}. "
+                        f"NEWS SENTIMENT VETO ACTIVE for {pair}: {reason}. "
                         f"Vetoing opportunistic entry to preserve capital."
                     )
                     continue
@@ -1338,6 +1918,13 @@ class AISupervisorDaemon:
         self.state["ai_candidate_radar"] = all_candidate_radar
         self.save_state()
 
+        if self.execution_disabled:
+            logger.info(
+                f"Scan complete: Candidate radar updated with {len(cluster_opportunities)} cluster opportunities. "
+                f"EXECUTION_DISABLED: Order dispatch suppressed (monitoring only mode)."
+            )
+            return
+
         if not cluster_opportunities:
             logger.info("Scan complete: No valid opportunities meeting entry & idle criteria across available clusters.")
             return
@@ -1349,32 +1936,49 @@ class AISupervisorDaemon:
         # 6. Select highest priority / R:R candidate per unoccupied cluster
         best_cluster_candidates = []
         for c_name, opps in cluster_opportunities.items():
-            exp_in_cluster = [o for o in opps if o.get('regime') == 'prebreakout_expansion']
             news_in_cluster = [o for o in opps if o.get('regime') == 'news_catalyst']
-            if exp_in_cluster:
+            exp_in_cluster = [o for o in opps if o.get('regime') == 'prebreakout_expansion']
+            if news_in_cluster:
+                best_in_cluster = max(news_in_cluster, key=lambda x: (x.get('headline_score', 0.0), x.get('rr_ratio', 2.0)))
+            elif exp_in_cluster:
                 best_in_cluster = max(exp_in_cluster, key=lambda x: x.get('rr_ratio', 2.5))
-            elif news_in_cluster:
-                best_in_cluster = max(news_in_cluster, key=lambda x: x.get('rr_ratio', 2.0))
             else:
                 best_in_cluster = max(opps, key=lambda x: x['rr_ratio'])
             best_cluster_candidates.append(best_in_cluster)
 
-        # Sort selected cluster candidates (Expansion first, then News, then highest R:R)
+        # Sort selected cluster candidates (News Catalyst FIRST as highest-priority fundamental event, then Expansion, then highest R:R)
         best_cluster_candidates.sort(
             key=lambda x: (
-                2 if x.get('regime') == 'prebreakout_expansion' else (
-                    1 if x.get('regime') == 'news_catalyst' else 0
+                3 if x.get('regime') == 'news_catalyst' else (
+                    2 if x.get('regime') == 'prebreakout_expansion' else 1
                 ),
                 x.get('rr_ratio', 0.0)
             ),
             reverse=True
         )
 
-        # Take up to available slots
-        dispatch_targets = best_cluster_candidates[:slots_to_fill]
+        # Filter candidate targets by directional quota (max 2 Longs, max 2 Shorts in total portfolio)
+        open_status = self.client.get_status()
+        current_longs = sum(1 for t in open_status if not t.get('is_short', False))
+        current_shorts = sum(1 for t in open_status if t.get('is_short', False))
+
+        valid_candidates = []
+        for cand in best_cluster_candidates:
+            c_side = cand.get('side', 'long')
+            if c_side == 'long':
+                if current_longs < 2:
+                    valid_candidates.append(cand)
+                    current_longs += 1
+            else:
+                if current_shorts < 2:
+                    valid_candidates.append(cand)
+                    current_shorts += 1
+
+        dispatch_targets = valid_candidates[:slots_to_fill]
 
         bal_data = self.client.get_balance()
         total_balance = float(bal_data.get('total', 1000.0))
+        free_balance = self.get_free_balance()
         # Dedicated 4-Slot Architecture: 3 Core slots (stake = wallet / 3.0).
         # Base stake is sized to Core slot (wallet / 3.0 * 0.95).
         # Expansion Engine receives 0.50x of this -> effective stake = wallet / 6.0.
@@ -1412,11 +2016,23 @@ class AISupervisorDaemon:
             # dynamically scales prebreakout_expansion by 0.50x and news_catalyst by 0.60x.
             stake_amount = base_stake
 
-            # Secondary Event Risk Blackout Safety Check
+            # Secondary News Sentiment & Event Risk Blackout Safety Check
             sent_state = self.get_sentiment_state()
-            pair_sent = sent_state.get("pairs", {}).get(pair, {})
-            if pair_sent.get("blackout_active"):
-                logger.warning(f"DISPATCH ABORTED by Event Risk Blackout for {pair}: {pair_sent.get('blackout_reason')}")
+            macro_sent = sent_state.get("macro_sentiment", {})
+            macro_blackout = bool(sent_state.get("macro_blackout_active", False) or macro_sent.get("macro_blackout_active", False))
+            macro_crash = bool(sent_state.get("macro_crash_alert", False) or macro_sent.get("macro_crash_alert", False))
+            pair_sent = sent_state.get("pairs", {}).get(pair) or sent_state.get("pairs", {}).get(f"{pair}:USDT") or sent_state.get("pairs", {}).get(pair.split(":")[0]) or {}
+            p_blackout = bool(pair_sent.get("blackout_active", False) or pair_sent.get("is_event_risk_blackout", False))
+            p_score = float(pair_sent.get("sentiment_score", 0.0) or 0.0)
+
+            if p_blackout or macro_blackout:
+                logger.warning(f"DISPATCH ABORTED by Blackout for {pair}: {pair_sent.get('blackout_reason', 'Macro Blackout')}")
+                continue
+            if side == "long" and (p_score < -0.35 or macro_crash):
+                logger.warning(f"DISPATCH ABORTED by Negative News Shock / Macro Crash Alert for {pair} (score={p_score:.3f}, macro_crash={macro_crash})")
+                continue
+            if side == "short" and (p_score >= 0.40):
+                logger.warning(f"DISPATCH ABORTED by Positive News Catalyst Shock for short on {pair} (score={p_score:.3f} >= 0.40)")
                 continue
 
             # Secondary Derivatives Safety Check
@@ -1424,6 +2040,26 @@ class AISupervisorDaemon:
             pair_deriv = deriv_state.get("pairs", {}).get(pair, {})
             if side == "long" and pair_deriv.get("squeeze_signal") == "LONG_FLUSH_WARNING":
                 logger.warning(f"DISPATCH ABORTED by Derivatives Long Flush Warning for {pair}")
+                continue
+
+            # Pre-Flight Free Margin & Collateral Guard (D2/D3 Fix)
+            # Ensure sufficient free collateral exists before dispatching maker limit order
+            if free_balance < (final_stake * 0.90):
+                logger.warning(
+                    f"PRE-FLIGHT MARGIN GUARD: Insufficient free collateral for {pair} entry. "
+                    f"Free=${free_balance:.2f} USDT, Required=${final_stake:.2f} USDT. Aborting dispatch."
+                )
+                self.state.setdefault("failed_dispatches", []).append({
+                    "pair": pair,
+                    "side": side,
+                    "price": limit_price,
+                    "stake_amount": stake_amount,
+                    "effective_stake": final_stake,
+                    "entry_tag": entry_tag,
+                    "error": f"Insufficient free margin: free={free_balance:.2f}, required={final_stake:.2f}",
+                    "time": now.isoformat()
+                })
+                self.save_state()
                 continue
 
             logger.info(
@@ -1441,6 +2077,7 @@ class AISupervisorDaemon:
 
             if success:
                 logger.info(f"SUCCESS: Dynamic resting maker order placed on {pair} [{c_name}] at {limit_price} ({side})!")
+                free_balance = max(0.0, free_balance - final_stake)
                 self.state["ai_orders"].append({
                     "pair": pair,
                     "side": side,
@@ -1448,6 +2085,8 @@ class AISupervisorDaemon:
                     "cluster": c_name,
                     "regime": regime,
                     "entry_tag": entry_tag,
+                    "proposed_stake": stake_amount,
+                    "effective_stake": final_stake,
                     "stake_amount": final_stake,
                     "time": now.isoformat(),
                     "rr_ratio": target['rr_ratio'],
@@ -1460,6 +2099,16 @@ class AISupervisorDaemon:
                 occupied_clusters.add(c_name)
             else:
                 logger.error(f"Failed to place dynamic force_enter order on {pair}: {res}")
+                self.state.setdefault("failed_dispatches", []).append({
+                    "pair": pair,
+                    "side": side,
+                    "price": limit_price,
+                    "stake_amount": stake_amount,
+                    "entry_tag": entry_tag,
+                    "error": str(res),
+                    "time": now.isoformat()
+                })
+                self.save_state()
 
     def start(self, poll_interval_sec: int = 60):
         logger.info("=================================================================")
@@ -1494,7 +2143,25 @@ class AISupervisorDaemon:
         return self.state.get("ai_candidate_radar", [])
 
     def cancel_resting_order(self, trade_id: int):
-        """Cancels an unfilled resting limit order via Freqtrade REST API."""
+        """Cancels an unfilled resting limit order via Freqtrade REST API.
+
+        Point 4 hardening: refuses to act on any trade that is not an AI
+        trade (see is_ai_trade), and on trade ids not currently open.
+        """
+        matched = None
+        for t in self.client.get_status():
+            if t.get('trade_id') == trade_id or t.get('id') == trade_id:
+                matched = t
+                break
+        if matched is None:
+            logger.warning(f"[SCOPE-GUARD] cancel_resting_order refused: trade #{trade_id} not found in open status.")
+            return False, "Refused: trade not found in open status"
+        if not self.is_ai_trade(matched):
+            logger.warning(
+                f"[SCOPE-GUARD] cancel_resting_order refused for non-AI trade #{trade_id} "
+                f"(enter_tag={matched.get('enter_tag')!r})"
+            )
+            return False, "Refused: not an AI trade"
         return self.client.cancel_open_order(trade_id)
 
     def stop(self):
