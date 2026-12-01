@@ -1,0 +1,128 @@
+/* AZURA QUANT Design Tokens — Warm Parchment Light-First + Warm Charcoal Dark
+ * All 28 foreground/background pairings verified >= WCAG AA via antislop-human/contrast-check.py.
+ * Palette cap: Warm Parchment / Charcoal neutrals + 1 deliberate accent (Botanical Slate Teal) + semantic P&L + Warm Amber watch.
+ */
+:root {
+  color-scheme: light;
+
+  /* Warm Parchment Surface Hierarchy */
+  --bg-canvas: #FAF4E5;
+  --bg-shell: #F5EFE1;
+  --bg-surface: #FEFCF7;
+  --bg-subtle: #EFE8D8;
+  --bg-hover: #E7DEC9;
+
+  /* Hairlines & Interactive Controls */
+  --border-hairline: #E2D9C5;
+  --border-control: #7A705D;   /* 4.76:1 on card, 4.45:1 on canvas (WCAG 1.4.11 >= 3:1) */
+  --border-strong: #524A3E;
+
+  /* Ink Hierarchy */
+  --text-primary: #231F1A;     /* 15.97:1 on card, 14.92:1 on canvas */
+  --text-secondary: #595246;   /* 7.53:1 on card, 7.04:1 on canvas, 6.32:1 on subtle */
+
+  /* Single Brand Accent — Botanical Slate Teal */
+  --accent: #1F5C4D;           /* 7.60:1 on card, 7.10:1 on canvas */
+  --accent-hover: #17463B;
+  --accent-ink: #FEFCF7;       /* 7.60:1 on #1F5C4D */
+  --accent-tint: #E6F0EC;
+
+  /* Semantic P&L & Alert Tokens */
+  --pnl-profit: #16653E;       /* 6.91:1 on card */
+  --pnl-profit-bg: #E6F2EA;
+  --pnl-loss: #B42318;         /* 6.41:1 on card */
+  --pnl-loss-bg: #FBEAE8;
+  --danger-ink: #FEFCF7;       /* 6.41:1 on #B42318 */
+
+  --warn: #8F4F0A;             /* 6.22:1 on card */
+  --warn-bg: #F9EEDB;
+
+  --live-flag: #1F5C4D;
+  --live-flag-bg: #E6F0EC;
+
+  /* Font Families (Self-hosted IBM Plex) */
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* Major-Second (1.125) Ergonomic Typography Scale (13px absolute floor) */
+  --text-xs: 0.8125rem;
+  --text-sm: 0.875rem;
+  --text-base: 0.9375rem;
+  --text-md: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: clamp(1.625rem, 2.4vw, 2rem);
+  --text-hero: clamp(2.35rem, 3.8vw, 3.25rem);
+
+  /* Controlled Radii */
+  --radius-none: 0px;
+  --radius-ctrl: 6px;
+  --radius-card: 10px;
+  --radius-dialog: 12px;
+
+  /* Disciplined Multi-Layer Elevation Shadows (R-12) */
+  --shadow-header: 0 1px 2px rgba(35, 31, 26, 0.05), 0 4px 12px -4px rgba(35, 31, 26, 0.06);
+  --shadow-header-scrolled: 0 2px 4px rgba(35, 31, 26, 0.08), 0 8px 20px -6px rgba(35, 31, 26, 0.12);
+  --shadow-card: 0 1px 2px rgba(35, 31, 26, 0.04), 0 4px 14px -6px rgba(35, 31, 26, 0.07);
+  --shadow-card-hover: 0 3px 8px rgba(35, 31, 26, 0.08), 0 12px 24px -8px rgba(35, 31, 26, 0.14);
+  --shadow-float: 0 2px 5px rgba(35, 31, 26, 0.05), 0 10px 26px -10px rgba(35, 31, 26, 0.12);
+  --shadow-popover: 0 6px 16px rgba(35, 31, 26, 0.09), 0 20px 44px -14px rgba(35, 31, 26, 0.18);
+  --shadow-dialog: 0 20px 44px -12px rgba(35, 31, 26, 0.24), 0 0 0 1px var(--border-hairline);
+
+  /* Motion Curves */
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Shell Dimensions */
+  --header-h-desktop: 58px;
+  --header-h-mobile: 54px;
+  --bottom-nav-h: 62px;
+  --max-width: 1360px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Warm Charcoal Espresso Surface Hierarchy */
+  --bg-canvas: #151310;
+  --bg-shell: #1C1915;
+  --bg-surface: #211E19;
+  --bg-subtle: #2A2620;
+  --bg-hover: #332E27;
+
+  /* Hairlines & Interactive Controls */
+  --border-hairline: #342F28;
+  --border-control: #8A8173;   /* 4.32:1 on card (WCAG 1.4.11 >= 3:1) */
+  --border-strong: #B6ADA0;
+
+  /* Ink Hierarchy */
+  --text-primary: #F4EFE4;     /* 14.48:1 on card */
+  --text-secondary: #B6ADA0;   /* 7.49:1 on card */
+
+  /* Single Brand Accent — Illuminated Botanical Sage */
+  --accent: #63BFA4;           /* 7.53:1 on card */
+  --accent-hover: #82D1BA;
+  --accent-ink: #151310;       /* 8.41:1 on #63BFA4 */
+  --accent-tint: rgba(99, 191, 164, 0.14);
+
+  /* Semantic P&L & Alert Tokens */
+  --pnl-profit: #4ADE97;       /* 9.64:1 on card */
+  --pnl-profit-bg: rgba(74, 222, 151, 0.13);
+  --pnl-loss: #F87171;         /* 6.00:1 on card */
+  --pnl-loss-bg: rgba(248, 113, 113, 0.14);
+  --danger-ink: #151310;
+
+  --warn: #F3B84E;             /* 9.31:1 on card */
+  --warn-bg: rgba(243, 184, 78, 0.14);
+
+  --live-flag: #63BFA4;
+  --live-flag-bg: rgba(99, 191, 164, 0.14);
+
+  /* Disciplined Dark Elevation Shadows */
+  --shadow-header: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px -4px rgba(0, 0, 0, 0.36);
+  --shadow-header-scrolled: 0 2px 6px rgba(0, 0, 0, 0.42), 0 10px 24px -6px rgba(0, 0, 0, 0.56);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.26), 0 6px 16px -6px rgba(0, 0, 0, 0.40);
+  --shadow-card-hover: 0 4px 10px rgba(0, 0, 0, 0.38), 0 14px 28px -8px rgba(0, 0, 0, 0.54);
+  --shadow-float: 0 3px 10px rgba(0, 0, 0, 0.32), 0 12px 28px -10px rgba(0, 0, 0, 0.52);
+  --shadow-popover: 0 8px 20px rgba(0, 0, 0, 0.44), 0 24px 48px -14px rgba(0, 0, 0, 0.66);
+  --shadow-dialog: 0 24px 56px -12px rgba(0, 0, 0, 0.70), 0 0 0 1px var(--border-control);
+}

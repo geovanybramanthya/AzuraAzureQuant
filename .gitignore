@@ -93,3 +93,16 @@ desktop.ini
 .vscode/
 *.swp
 *.swo
+# Allow curated dashboard historical benchmark dataset while ignoring raw OHLCV data/
+!user_data/dashboard/data/
+!user_data/dashboard/data/benchmark_active.json
+
+# Runtime backups, ad-hoc research artifacts, and rotated logs
+*.log.*
+Temp/
+backups/
+backups-*/
+brag-output/
+v27_pc_backtest/
+user_data/vps_live_trades_orders.json
+user_data/config_futures_v32_paper.json
