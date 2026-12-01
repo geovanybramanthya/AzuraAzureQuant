@@ -1,5 +1,5 @@
 {
-    "max_open_trades": 4,
+    "max_open_trades": 8,
     "stake_currency": "USDT",
     "stake_amount": "unlimited",
     "tradable_balance_ratio": 0.95,
@@ -12,19 +12,18 @@
     "margin_mode": "isolated",
     "timeframe": "1h",
     "unfilledtimeout": {
-        "entry": 1440,
+        "entry": 240,
         "exit": 60,
+        "exit_timeout_count": 2,
         "unit": "minutes"
     },
+    "exit_profit_only": true,
+    "exit_profit_offset": 0.002,
     "entry_pricing": {
-        "price_side": "other",
+        "price_side": "same",
         "use_order_book": true,
         "order_book_top": 1,
-        "price_last_balance": 0.0,
-        "check_depth_of_market": {
-            "enabled": false,
-            "bids_to_ask_delta": 1
-        }
+        "price_last_balance": 0.0
     },
     "exit_pricing": {
         "price_side": "other",
@@ -35,8 +34,20 @@
         "name": "bybit",
         "key": "",
         "secret": "",
-        "ccxt_config": {},
-        "ccxt_async_config": {},
+        "ccxt_config": {
+            "enableRateLimit": true,
+            "options": {
+                "adjustForTimeDifference": true,
+                "recvWindow": 10000
+            }
+        },
+        "ccxt_async_config": {
+            "enableRateLimit": true,
+            "options": {
+                "adjustForTimeDifference": true,
+                "recvWindow": 10000
+            }
+        },
         "pair_whitelist": [
             "BTC/USDT:USDT",
             "ETH/USDT:USDT",
@@ -47,7 +58,11 @@
             "PAXG/USDT:USDT",
             "HYPE/USDT:USDT"
         ],
-        "pair_blacklist": []
+        "pair_blacklist": [],
+        "enable_ws": {
+            "ohlcv": true,
+            "orderbook": false
+        }
     },
     "pairlists": [
         {
@@ -69,10 +84,23 @@
         "username": "freqtrader",
         "password": ""
     },
-    "bot_name": "AzuraPortfolioAlpha",
+    "bot_name": "AzuraQuant_V32R4",
     "initial_state": "running",
-    "force_entry_enable": true,
+    "force_entry_enable": false,
     "internals": {
         "process_throttle_secs": 5
+    },
+    "order_types": {
+        "entry": "limit",
+        "exit": "limit",
+        "emergency_exit": "market",
+        "force_exit": "market",
+        "stoploss": "market",
+        "stoploss_on_exchange": true,
+        "stoploss_on_exchange_interval": 60
+    },
+    "order_time_in_force": {
+        "entry": "GTC",
+        "exit": "GTC"
     }
 }
