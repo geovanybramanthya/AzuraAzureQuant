@@ -906,15 +906,15 @@ def build_active_model_meta(strategy_name: str, cfg_info: dict, is_real: bool) -
         "execution_mode": "Live Real Funds" if is_real else "Paper Dry-Run",
         "exchange": "Bybit Linear Futures",
         "margin_mode": "Isolated",
-        "timeframe": "1H / 4H",
+        "timeframe": "1H / 4H / 1D",
         "whitelist_count": len(cfg_info.get("whitelist") or []),
         "max_open_trades": int(cfg_info.get("max_open_trades") or 8),
     }
 
 
-def compute_pair_conviction(col_val) -> dict:
+def compute_pair_conviction(col_val, model_label: str = "V34") -> dict:
     """
-    Compute deterministic 0..100 execution conviction from real Freqtrade V32-R4
+    Compute deterministic 0..100 execution conviction from real Freqtrade Omni
     pair_candles columns across 5 pillars (max 88 when monitoring; 94..99 when armed).
     """
     if not callable(col_val):
@@ -1266,7 +1266,7 @@ def compute_pair_conviction(col_val) -> dict:
     elif er_24 is not None:
         passed_gates.append(f"ER {er_24:.2f}")
 
-    # Armed override when V32-R4 live entry signal fires
+    # Armed override when active Omni live entry signal fires
     if enter_long or enter_short:
         direction = "LONG" if enter_long else "SHORT"
         side_total = long_total if direction == "LONG" else short_total
@@ -1278,13 +1278,14 @@ def compute_pair_conviction(col_val) -> dict:
             "funding": long_funding if direction == "LONG" else short_funding,
         }
         armed_score = int(_clamp(94 + round((side_total / 88.0) * 5.0), 94, 99))
+        lbl = _safe_str(model_label) or "V34"
         return {
             "conviction_score": armed_score,
             "candidate_direction": direction,
             "candidate_status": "ARMED",
-            "setup_hint": enter_tag or (f"V32-R4 {direction.title()} Signal"),
+            "setup_hint": enter_tag or (f"{lbl} {direction.title()} Signal"),
             "passed_gates": passed_gates[:4],
-            "blocking_gate": "Live V32-R4 entry signal active",
+            "blocking_gate": f"Live {lbl} entry signal active",
             "gate_breakdown": breakdown,
         }
 
@@ -1404,6 +1405,10 @@ def get_bot_market_intelligence(mode: str) -> list:
 
     cfg_info = get_config_info(mode=norm)
     pairs = cfg_info["whitelist"]
+    sc_cfg = _ft_api_get(norm, "show_config", timeout=3.0) or {}
+    active_model_label = _derive_short_model_label(sc_cfg.get("strategy") or cfg_info.get("strategy") or "")
+    if active_model_label == "OFFLINE":
+        active_model_label = "V34"
     tickers = get_public_tickers(pairs)
     deriv = get_derivatives_data()
     deriv_pairs = deriv.get("pairs", {})
@@ -1454,10 +1459,10 @@ def get_bot_market_intelligence(mode: str) -> list:
             enter_short = _safe_int_flag(col_val("enter_short"))
             enter_tag = _safe_str(col_val("enter_tag"))
             last_candle_utc = col_val("date")
-            conviction = compute_pair_conviction(col_val)
+            conviction = compute_pair_conviction(col_val, model_label=active_model_label)
 
         if conviction is None:
-            conviction = compute_pair_conviction(lambda _name: None)
+            conviction = compute_pair_conviction(lambda _name: None, model_label=active_model_label)
 
         if enter_long:
             signal_state = "LONG SIGNAL"
