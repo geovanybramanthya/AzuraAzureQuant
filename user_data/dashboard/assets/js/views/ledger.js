@@ -1,5 +1,5 @@
 /* View 3: Trade Ledger - Full Uncapped Live History, Daily P&L Calendar, Pair Breakdown, CSV Export */
-import { downloadCsv, esc, fmtPct, fmtPrice, fmtUsdt, fmtUtcShort, pnlClass } from '../format.js?v=20261129c';
+import { downloadCsv, esc, fmtPct, fmtPrice, fmtUsdt, fmtUtcShort, pnlClass } from '../format.js?v=20261205b';
 
 const PAGE_SIZE = 20;
 
@@ -7,7 +7,7 @@ export function renderLedger(root, data, { filters, onFilterChange, stageClass =
   const sum = data.session_summary || {};
   const allTrades = data.closed_trades || [];
   const pairs = data.config?.whitelist || [];
-  const modelShort = data.active_model?.short_label || 'V32-R4';
+  const modelShort = data.active_model?.short_label || 'V35-R2';
   const heatmaps = sum.monthly_heatmaps || {};
   const months = sum.available_months && sum.available_months.length
     ? sum.available_months

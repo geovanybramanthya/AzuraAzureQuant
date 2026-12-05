@@ -3,22 +3,24 @@
  * Layer 2: Execution Candidates & Dynamic Conviction Cards (click -> Market & Chart)
  * Layer 3: Open Positions & Emergency Controls, Equity Chart, Recent Executions & Engine Telemetry
  */
-import { esc, fmtAge, fmtCountdown, fmtPct, fmtPrice, fmtUsdt, fmtUtcShort, pnlClass } from '../format.js?v=20261129c';
-import { mountEquityChart } from '../charts.js?v=20261129c';
+import { esc, fmtAge, fmtCountdown, fmtPct, fmtPrice, fmtUsdt, fmtUtcShort, pnlClass } from '../format.js?v=20261205b';
+import { mountEquityChart } from '../charts.js?v=20261205b';
 
 function resolveModel(data) {
   const am = data?.active_model || {};
-  const name = am.name || data?.strategy || 'ApexDualAlpha_Omni_V32_LiveReady';
+  const name = am.name || data?.strategy || 'ApexDualAlpha_Omni_V35R2_LiveReady';
   let shortLabel = am.short_label;
   if (!shortLabel) {
-    const m = String(name).match(/V\d+(?:[_-]?R\d+)?/i);
-    shortLabel = m ? m[0].toUpperCase().replace('_', '-') : 'V32-R4';
+    const m = String(name).match(/V(\d+)(?:[_-]?R(\d+))?/i);
+    shortLabel = m ? (m[2] ? `V${m[1]}-R${m[2]}` : `V${m[1]}`) : 'V35-R2';
   }
   const displayName = am.display_name || `Apex Omni ${shortLabel}`;
+  const nlVersion = am.news_layer_version || data?.news_sentiment?.screened_intelligence?.nl_version || 'NL-V3.1';
   return {
     name,
     shortLabel,
     displayName,
+    nlVersion,
     executionMode: am.execution_mode || 'Live Real Funds',
     exchange: am.exchange || 'Bybit Linear Futures',
     marginMode: am.margin_mode || 'Isolated',
@@ -85,6 +87,10 @@ export function renderOverview(
     onInspectPair,
     showAllCandidates = false,
     onToggleShowAllCandidates,
+    newsFilter = 'top',
+    showAllNews = false,
+    onChangeNewsFilter,
+    onToggleShowAllNews,
     stageClass = '',
   } = {},
 ) {
@@ -188,6 +194,8 @@ export function renderOverview(
         ${renderCandidatesGrid(visibleCandidates)}
       </section>
 
+      ${renderNewsScreeningSection(data, model, { newsFilter, showAllNews })}
+
       <section class="section-block" aria-labelledby="pos-heading">
         <div class="section-head">
           <h2 id="pos-heading" class="section-title">Open Positions &amp; Active Orders</h2>
@@ -253,8 +261,8 @@ export function renderOverview(
                 <span class="kv-val mono">${esc(fmtAge(feeds.derivatives))}</span>
               </li>
               <li class="kv-row">
-                <span class="kv-key">Sentiment Feed</span>
-                <span class="kv-val mono">${esc(fmtAge(feeds.sentiment))}</span>
+                <span class="kv-key">News Layer</span>
+                <span class="kv-val mono">${esc(model.nlVersion)} &middot; ${esc(fmtAge(feeds.sentiment))}</span>
               </li>
               <li class="kv-row">
                 <span class="kv-key">Margin Mode</span>
@@ -281,6 +289,20 @@ export function renderOverview(
   const toggleBtn = root.querySelector('#ov-toggle-candidates');
   if (toggleBtn && typeof onToggleShowAllCandidates === 'function') {
     toggleBtn.addEventListener('click', () => onToggleShowAllCandidates());
+  }
+
+  // Wire News Screening Intelligence filters & expand
+  root.querySelectorAll('[data-news-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const f = btn.getAttribute('data-news-filter');
+      if (f && typeof onChangeNewsFilter === 'function') {
+        onChangeNewsFilter(f);
+      }
+    });
+  });
+  const toggleNewsBtn = root.querySelector('#ov-toggle-news');
+  if (toggleNewsBtn && typeof onToggleShowAllNews === 'function') {
+    toggleNewsBtn.addEventListener('click', () => onToggleShowAllNews());
   }
 
   // Wire Emergency buttons
@@ -477,5 +499,238 @@ function renderRecentTrades(trades) {
         <tbody>${rowsHtml}</tbody>
       </table>
     </div>
+  `;
+}
+
+function fmtMinutesCompact(mins) {
+  const n = Number(mins);
+  if (!Number.isFinite(n) || n < 0) return '--';
+  if (n < 60) return `${Math.round(n)}m`;
+  const h = Math.floor(n / 60);
+  if (h < 24) return `${h}h ${Math.round(n % 60)}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h`;
+}
+
+function newsTierMeta(tier) {
+  const t = String(tier || 'LOW').toUpperCase();
+  if (t === 'CRITICAL') return { cls: 'news-tier--critical', tagCls: 'tag--loss', label: 'CRITICAL' };
+  if (t === 'HIGH') return { cls: 'news-tier--high', tagCls: 'tag--warn', label: 'HIGH' };
+  if (t === 'WATCH') return { cls: 'news-tier--watch', tagCls: 'tag--accent', label: 'WATCH' };
+  return { cls: 'news-tier--low', tagCls: '', label: 'INFO' };
+}
+
+function newsDirTagClass(dir) {
+  const d = String(dir || '').toUpperCase();
+  if (d === 'BULLISH') return 'tag--profit';
+  if (d === 'BEARISH') return 'tag--loss';
+  return '';
+}
+
+function fmtUtcMonthDay(isoStr) {
+  if (!isoStr || typeof isoStr !== 'string') return '';
+  const m = isoStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return '';
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const mo = Number(m[2]);
+  const dy = Number(m[3]);
+  if (mo < 1 || mo > 12) return '';
+  return `${months[mo - 1]} ${dy}`;
+}
+
+function renderNewsScreeningSection(data, model, { newsFilter = 'top', showAllNews = false } = {}) {
+  const sent = data.news_sentiment || {};
+  const intel = sent.screened_intelligence || {};
+  const allItems = Array.isArray(intel.items) ? intel.items : [];
+  const nlVer = intel.nl_version || model.nlVersion || 'NL-V3.1';
+  const threatLevel = String(intel.threat_level || 'CALM').toUpperCase();
+  const threatLabel = intel.threat_label || 'ALL CLEAR · MONITORING';
+  const activeGuards = Array.isArray(intel.active_guards) ? intel.active_guards : [];
+  const macroWin = intel.macro_window || {};
+  const totalScreened = Number(intel.total_screened || allItems.length || 0);
+  const criticalCount = Number(intel.critical_count || 0);
+  const highImpactCount = Number(intel.high_impact_count || 0);
+
+  const threatCls = threatLevel === 'CRITICAL'
+    ? 'news-threat--critical'
+    : (threatLevel === 'ELEVATED' ? 'news-threat--elevated' : 'news-threat--calm');
+
+  let filtered = allItems;
+  if (newsFilter === 'danger') {
+    filtered = allItems.filter((it) => it.risk_tier === 'CRITICAL' || it.risk_tier === 'HIGH' || it.blackout || it.is_shock);
+  } else if (newsFilter === 'top') {
+    filtered = allItems.slice(0, 12);
+  }
+
+  const visibleItems = showAllNews ? filtered : filtered.slice(0, 5);
+
+  const upcomingEvents = Array.isArray(macroWin.upcoming_events) ? macroWin.upcoming_events : [];
+  const nextSourceBadge = macroWin.next_event_source === 'NEWS_RAG'
+    ? '<span class="news-upcoming-src mono">NEWS</span>'
+    : '';
+
+  const macroCountdownHtml = macroWin.next_event_title
+    ? `<span class="news-macro-pill mono" title="${esc(macroWin.next_event_title)} (${esc(macroWin.next_event_source || 'CALENDAR')})">
+         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+           <circle cx="8" cy="8" r="6.2"></circle>
+           <path d="M8 4.4v3.8l2.5 1.5" stroke-linecap="round"></path>
+         </svg>
+         Next Catalyst: <strong>${esc(macroWin.next_event_type || 'EVENT')}</strong> in ${esc(fmtMinutesCompact(macroWin.minutes_to_next))}
+         ${nextSourceBadge}
+         ${macroWin.state && macroWin.state !== 'NONE' ? `<span class="tag tag--accent">${esc(macroWin.state)}</span>` : ''}
+       </span>`
+    : '';
+
+  const upcomingStripHtml = upcomingEvents.length
+    ? `<div class="news-upcoming-strip" aria-label="Upcoming macro, seasonal, and news-detected catalysts">
+         <span class="news-upcoming-label">Upcoming Radar:</span>
+         ${upcomingEvents.slice(0, 5).map((ev) => {
+           const isRag = ev.source_type === 'NEWS_RAG';
+           const md = fmtUtcMonthDay(ev.timestamp_utc);
+           const eta = fmtMinutesCompact(ev.minutes_to_event);
+           const mentions = Number(ev.news_mentions || 0);
+           const badge = isRag
+             ? '<span class="news-upcoming-src mono">NEWS</span>'
+             : (mentions > 0 ? `<span class="news-upcoming-src mono">${mentions} news</span>` : '');
+           const tip = isRag && ev.source_title
+             ? `${ev.title} · Detected from news: ${ev.source_title}`
+             : `${ev.title} (${ev.source_type || 'CALENDAR'})`;
+           const inner = `
+             <span class="news-upcoming-tag mono">${esc(ev.event_type || 'EVENT')}</span>
+             <span class="news-upcoming-eta mono">${esc(eta)}${md ? ` (${esc(md)})` : ''}</span>
+             ${badge}
+           `;
+           if (ev.source_link && (ev.source_link.startsWith('https://') || ev.source_link.startsWith('http://'))) {
+             return `<a href="${esc(ev.source_link)}" target="_blank" rel="noopener noreferrer" class="news-upcoming-chip ${isRag ? 'news-upcoming-chip--rag' : ''}" title="${esc(tip)}">${inner}</a>`;
+           }
+           return `<span class="news-upcoming-chip ${isRag ? 'news-upcoming-chip--rag' : ''}" title="${esc(tip)}">${inner}</span>`;
+         }).join('')}
+       </div>`
+    : '';
+
+  const guardsHtml = activeGuards.length
+    ? `<div class="news-guards-strip" role="status" aria-label="Active News Layer entry guards">
+         <span class="news-guards-label">Active Guards:</span>
+         ${activeGuards.map((g) => `
+           <span class="tag tag--loss mono" title="${esc(g.reason || '')}">
+             ${esc(g.pair)} &middot; ${esc(g.side)}
+           </span>
+         `).join('')}
+       </div>`
+    : '';
+
+  let bodyHtml = '';
+  if (!allItems.length) {
+    bodyHtml = `
+      <div class="state-box" style="border:0; box-shadow:none;">
+        <p class="state-title">News Layer ${esc(nlVer)} feed unavailable</p>
+        <p class="state-desc">Waiting for live screened headlines from freqtrade-sentiment daemon.</p>
+      </div>
+    `;
+  } else if (!visibleItems.length) {
+    bodyHtml = `
+      <div class="state-box" style="border:0; box-shadow:none;">
+        <p class="state-title">No critical or high-impact threats detected</p>
+        <p class="state-desc">${totalScreened} articles screened by ${esc(nlVer)} with zero active blackout triggers. Switch to "Top Impact" or "All Screened" to inspect background market flow.</p>
+      </div>
+    `;
+  } else {
+    bodyHtml = `
+      <ul class="news-intel-list">
+        ${visibleItems.map((item) => {
+          const score = Math.max(0, Math.min(100, Math.round(Number(item.impact_score || 0))));
+          const tm = newsTierMeta(item.risk_tier);
+          const pairs = Array.isArray(item.pairs) ? item.pairs : [];
+          const compVal = Number(item.compound_score || 0);
+          const compStr = `${compVal >= 0 ? '+' : ''}${compVal.toFixed(2)}`;
+          const safeLink = item.link && (item.link.startsWith('https://') || item.link.startsWith('http://')) ? item.link : '';
+          const headlineEl = safeLink
+            ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer" class="news-intel-title">${esc(item.title)}</a>`
+            : `<span class="news-intel-title">${esc(item.title)}</span>`;
+          const showReason = item.risk_tier === 'CRITICAL' || item.risk_tier === 'HIGH' || item.blackout;
+          const evLabel = String(item.event_type || 'MARKET_FLOW').replace(/_/g, ' ');
+
+          return `
+            <li class="news-intel-row ${tm.cls}">
+              <div class="news-score-col" aria-label="News danger conviction score ${score} out of 100, tier ${tm.label}">
+                <div class="news-score-val mono">${score}<span class="news-score-denom">/100</span></div>
+                <div class="news-meter" role="progressbar" aria-valuenow="${score}" aria-valuemin="0" aria-valuemax="100">
+                  <div class="news-meter-fill" style="--score-scale: ${(score / 100).toFixed(2)};"></div>
+                </div>
+                <span class="news-tier-label mono">${tm.label}</span>
+              </div>
+
+              <div class="news-content-col">
+                <div class="news-headline-wrap">
+                  ${headlineEl}
+                </div>
+                ${showReason && item.impact_reason ? `
+                  <div class="news-reason-callout">${esc(item.impact_reason)}</div>
+                ` : ''}
+                <div class="news-signal-meta">
+                  <span class="tag ${tm.tagCls} mono">${esc(item.policy_effect || 'MONITOR')}</span>
+                  <span class="tag ${newsDirTagClass(item.direction)} mono">${esc(item.direction || 'NEUTRAL')}</span>
+                  <span class="news-chip mono">${esc(evLabel)}</span>
+                  ${pairs.map((sym) => `<span class="news-chip ${item.core8_hit ? 'news-chip--core' : ''} mono">${esc(sym)}</span>`).join('')}
+                  <span class="news-source-meta mono">
+                    ${esc(item.source || 'Feed')}
+                    ${item.corroboration_count > 1 ? ` &middot; ${item.corroboration_count} sources` : ''}
+                    ${item.published_wib ? ` &middot; ${esc(item.published_wib)}` : ''}
+                  </span>
+                </div>
+              </div>
+
+              <div class="news-right-col mono">
+                <span class="news-polarity ${pnlClass(compVal)}" title="NL-V3.1 compound sentiment score">${esc(compStr)}</span>
+                <span class="news-sev-meta">Sev ${Number(item.severity || 1)}/5</span>
+              </div>
+            </li>
+          `;
+        }).join('')}
+      </ul>
+    `;
+  }
+
+  return `
+    <section class="section-block" aria-labelledby="news-intel-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="news-intel-heading" class="section-title">News Layer ${esc(nlVer)} &middot; Screened Intelligence</h2>
+          <span class="section-caption">
+            Instant threat &amp; conviction radar (${totalScreened} screened &middot; ${criticalCount} critical &middot; ${highImpactCount} high-impact &middot; ${esc(fmtAge(sent.age_sec))})
+          </span>
+        </div>
+        <div class="pill-tabs" role="group" aria-label="Filter screened news">
+          <button type="button" class="seg-btn" data-news-filter="top" aria-pressed="${newsFilter === 'top'}">Top Impact</button>
+          <button type="button" class="seg-btn" data-news-filter="danger" aria-pressed="${newsFilter === 'danger'}">Alerts (${highImpactCount})</button>
+          <button type="button" class="seg-btn" data-news-filter="all" aria-pressed="${newsFilter === 'all'}">All (${allItems.length})</button>
+        </div>
+      </div>
+
+      <div class="news-intel-shell">
+        <div class="news-status-strip ${threatCls}">
+          <div class="news-status-left">
+            <span class="news-threat-dot" aria-hidden="true"></span>
+            <strong class="news-threat-text mono">${esc(threatLabel)}</strong>
+            <span class="news-threat-sub">
+              ${activeGuards.length ? `${activeGuards.length} active guard(s)` : '0 entry blocks active'}
+            </span>
+          </div>
+          <div class="news-status-right">
+            ${macroCountdownHtml}
+          </div>
+        </div>
+        ${upcomingStripHtml}
+        ${guardsHtml}
+        ${bodyHtml}
+        ${filtered.length > 5 ? `
+          <div class="news-intel-footer">
+            <button type="button" id="ov-toggle-news" class="btn btn--sm" aria-expanded="${showAllNews ? 'true' : 'false'}">
+              ${showAllNews ? 'Show top 5 headlines' : `Show all ${filtered.length} screened headlines`}
+            </button>
+          </div>
+        ` : ''}
+      </div>
+    </section>
   `;
 }

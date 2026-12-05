@@ -1,10 +1,10 @@
 /* AZURA QUANT - Live-Only SPA Controller, Directional Whoosh Router, Sliding Nav, Keyboard Shortcuts & Emergency Modal */
-import { fetchBenchmark, fetchDeskData, postCancelOrder, postEmergencyClose, postLogout } from './api.js?v=20261129d';
-import { esc, fmtAge, fmtCountdown, fmtPrice, fmtUsdt, fmtUtcShort } from './format.js?v=20261129d';
-import { renderOverview } from './views/overview.js?v=20261129d';
-import { renderMarket } from './views/market.js?v=20261129d';
-import { renderLedger } from './views/ledger.js?v=20261129d';
-import { renderBenchmark } from './views/benchmark.js?v=20261129d';
+import { fetchBenchmark, fetchDeskData, postCancelOrder, postEmergencyClose, postLogout } from './api.js?v=20261205b';
+import { esc, fmtAge, fmtCountdown, fmtPrice, fmtUsdt, fmtUtcShort } from './format.js?v=20261205b';
+import { renderOverview } from './views/overview.js?v=20261205b';
+import { renderMarket } from './views/market.js?v=20261205b';
+import { renderLedger } from './views/ledger.js?v=20261205b';
+import { renderBenchmark } from './views/benchmark.js?v=20261205b';
 
 const VALID_VIEWS = ['overview', 'market', 'ledger', 'benchmark'];
 
@@ -18,17 +18,19 @@ function initialViewFromPath() {
 
 function resolveActiveModel(d) {
   const am = d?.active_model || {};
-  const name = am.name || d?.strategy || 'ApexDualAlpha_Omni_V32_LiveReady';
+  const name = am.name || d?.strategy || 'ApexDualAlpha_Omni_V35R2_LiveReady';
   let shortLabel = am.short_label;
   if (!shortLabel) {
-    const m = String(name).match(/V\d+(?:[_-]?R\d+)?/i);
-    shortLabel = m ? m[0].toUpperCase().replace('_', '-') : 'V32-R4';
+    const m = String(name).match(/V(\d+)(?:[_-]?R(\d+))?/i);
+    shortLabel = m ? (m[2] ? `V${m[1]}-R${m[2]}` : `V${m[1]}`) : 'V35-R2';
   }
   const displayName = am.display_name || `Apex Omni ${shortLabel}`;
+  const nlVersion = am.news_layer_version || d?.news_sentiment?.screened_intelligence?.nl_version || 'NL-V3.1';
   return {
     name,
     shortLabel,
     displayName,
+    nlVersion,
     executionMode: am.execution_mode || 'Live Real Funds',
     exchange: am.exchange || 'Bybit Linear Futures',
     marginMode: am.margin_mode || 'Isolated',
@@ -51,6 +53,8 @@ const state = {
   selectedPair: 'BTC/USDT:USDT',
   selectedTf: '1h',
   showAllCandidates: false,
+  newsFilter: 'top',
+  showAllNews: false,
   ledgerFilters: { pair: 'ALL', side: 'ALL', outcome: 'ALL', search: '', month: '', page: 1 },
   benchState: { dataset: 'holdout_oos', pair: 'ALL', side: 'ALL', search: '', page: 1 },
   activeViewHandle: null,
@@ -228,7 +232,7 @@ function updateContextStrip() {
       { label: 'Runtime & Process', val: `${health.freqtrade_version ? `Freqtrade ${health.freqtrade_version}` : 'Freqtrade'} · PID ${d.daemon_pid || '--'}` },
       { label: 'Balance Feed', val: balSrc },
       { label: 'Derivatives Feed', val: fmtAge(feeds.derivatives) },
-      { label: 'Sentiment Feed', val: fmtAge(feeds.sentiment) },
+      { label: `News Layer (${model.nlVersion})`, val: fmtAge(feeds.sentiment) },
       { label: 'Supervisor Guard', val: fmtAge(feeds.supervisor) },
       { label: 'Strategy Class ID', val: model.name },
     ];
@@ -321,6 +325,17 @@ function renderActiveView(stageClass = '') {
       showAllCandidates: state.showAllCandidates,
       onToggleShowAllCandidates() {
         state.showAllCandidates = !state.showAllCandidates;
+        renderActiveView('');
+      },
+      newsFilter: state.newsFilter,
+      showAllNews: state.showAllNews,
+      onChangeNewsFilter(nextFilter) {
+        state.newsFilter = nextFilter;
+        state.showAllNews = false;
+        renderActiveView('');
+      },
+      onToggleShowAllNews() {
+        state.showAllNews = !state.showAllNews;
         renderActiveView('');
       },
       onInspectPair(pair) {

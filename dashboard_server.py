@@ -719,16 +719,271 @@ def get_dryrun_equity_curve() -> list:
                 pass
 
 
+_CORE8_BASES = {p.split("/")[0].upper() for p in CORE8_WHITELIST}
+
+_HIGH_IMPACT_EVENT_TYPES = {
+    "SECURITY_INCIDENT",
+    "EXCHANGE_HALT",
+    "MACRO_POLICY",
+    "REGULATORY",
+    "SYSTEMIC_CRASH",
+    "PROTOCOL_EXPLOIT",
+}
+
+_MEDIUM_IMPACT_EVENT_TYPES = {
+    "ETF_FLOW",
+    "WHALE_FLOW",
+    "LIQUIDATION_CASCADE",
+    "EXCHANGE_LISTING",
+}
+
+
+def _safe_http_url(url) -> str:
+    s = _safe_str(url)
+    if s.startswith("https://") or s.startswith("http://"):
+        return s
+    return ""
+
+
+def _enrich_news_screening(data: dict) -> dict:
+    """
+    Build a deterministic, at-a-glance News Layer V3.1 screening intelligence
+    payload for the Overview dashboard card without altering legacy fields.
+    """
+    nl_contract = _safe_str(data.get("nl_v3_contract_version"))
+    nl_version = "NL-V3.1" if nl_contract.startswith("3.") else (f"NL-V{nl_contract}" if nl_contract else "NL-V3.1")
+
+    v35 = data.get("v35_asymmetric") if isinstance(data.get("v35_asymmetric"), dict) else {}
+    pair_guards_raw = v35.get("pair_guards") if isinstance(v35.get("pair_guards"), dict) else {}
+    active_guards = []
+    if _safe_bool(v35.get("systemic_halt"), False):
+        active_guards.append({"pair": "ALL", "side": "SYSTEMIC HALT", "reason": "Systemic crisis halt active"})
+    if _safe_bool(v35.get("global_long_block"), False):
+        active_guards.append({"pair": "ALL", "side": "LONG BLOCK", "reason": "Global long entry guard active"})
+    if _safe_bool(v35.get("global_short_block"), False):
+        active_guards.append({"pair": "ALL", "side": "SHORT BLOCK", "reason": "Global short entry guard active"})
+    for pair_key, pg in pair_guards_raw.items():
+        if not isinstance(pg, dict):
+            continue
+        sym = str(pair_key).split("/")[0].upper()
+        reason = _safe_str(pg.get("reason"), "Policy guard active")
+        if _safe_bool(pg.get("long_block"), False):
+            active_guards.append({"pair": sym, "side": "LONG BLOCK", "reason": reason})
+        if _safe_bool(pg.get("short_block"), False):
+            active_guards.append({"pair": sym, "side": "SHORT BLOCK", "reason": reason})
+
+    macro_cal = data.get("macro_calendar") if isinstance(data.get("macro_calendar"), dict) else {}
+    next_ev = macro_cal.get("next_event") if isinstance(macro_cal.get("next_event"), dict) else {}
+    active_ev = macro_cal.get("active_event") if isinstance(macro_cal.get("active_event"), dict) else {}
+    raw_upcoming = macro_cal.get("upcoming_events") if isinstance(macro_cal.get("upcoming_events"), list) else []
+    upcoming_events = []
+    for uev in raw_upcoming[:6]:
+        if not isinstance(uev, dict):
+            continue
+        ev_type_u = _safe_str(uev.get("event_type"))
+        ev_title_u = _safe_str(uev.get("title"))
+        if not ev_type_u and not ev_title_u:
+            continue
+        upcoming_events.append({
+            "id": _safe_str(uev.get("id")),
+            "event_type": ev_type_u or "EVENT",
+            "title": ev_title_u or ev_type_u,
+            "timestamp_utc": _safe_str(uev.get("timestamp_utc")),
+            "minutes_to_event": _safe_float(uev.get("minutes_to_event")),
+            "impact": _safe_str(uev.get("impact"), "MEDIUM").upper(),
+            "source_type": _safe_str(uev.get("source_type"), "CALENDAR").upper(),
+            "confidence": _safe_str(uev.get("confidence"), "OFFICIAL").upper(),
+            "news_mentions": int(_safe_float(uev.get("news_mentions"), 0.0) or 0),
+            "source_title": _safe_str(uev.get("source_title")),
+            "source_link": _safe_http_url(uev.get("source_link")),
+        })
+
+    if not upcoming_events and next_ev:
+        upcoming_events.append({
+            "id": _safe_str(next_ev.get("id")),
+            "event_type": _safe_str(next_ev.get("event_type"), "EVENT"),
+            "title": _safe_str(next_ev.get("title")),
+            "timestamp_utc": _safe_str(next_ev.get("timestamp_utc")),
+            "minutes_to_event": _safe_float(macro_cal.get("minutes_to_next_event")),
+            "impact": _safe_str(next_ev.get("impact"), "HIGH").upper(),
+            "source_type": "CALENDAR",
+            "confidence": "OFFICIAL",
+            "news_mentions": 0,
+            "source_title": "",
+            "source_link": "",
+        })
+
+    primary_next = upcoming_events[0] if upcoming_events else None
+    macro_window = {
+        "state": _safe_str(macro_cal.get("window_state"), "NONE"),
+        "pad_eligible": _safe_bool(macro_cal.get("pad_eligible"), False),
+        "active_event_title": _safe_str(active_ev.get("title")),
+        "next_event_title": _safe_str(primary_next["title"]) if primary_next else _safe_str(next_ev.get("title")),
+        "next_event_type": _safe_str(primary_next["event_type"]) if primary_next else _safe_str(next_ev.get("event_type")),
+        "next_event_source": _safe_str(primary_next["source_type"]) if primary_next else "CALENDAR",
+        "minutes_to_next": primary_next["minutes_to_event"] if primary_next else _safe_float(macro_cal.get("minutes_to_next_event")),
+        "upcoming_events": upcoming_events,
+        "news_extracted_count": int(_safe_float(macro_cal.get("news_extracted_count"), 0.0) or 0),
+        "news_matched_total": int(_safe_float(macro_cal.get("news_matched_total"), 0.0) or 0),
+    }
+
+    fast_shock = data.get("fast_shock") if isinstance(data.get("fast_shock"), dict) else {}
+    raw_feed = data.get("recent_feed") if isinstance(data.get("recent_feed"), list) else []
+
+    sev_base_map = {1: 18, 2: 38, 3: 58, 4: 78, 5: 92}
+    screened_items = []
+    for raw in raw_feed:
+        if not isinstance(raw, dict):
+            continue
+        title = _safe_str(raw.get("title"))
+        if not title:
+            continue
+        sev = int(_clamp(_safe_float(raw.get("severity"), 1.0) or 1.0, 1, 5))
+        comp = _safe_float(raw.get("compound_score"), _safe_float(raw.get("score"), 0.0)) or 0.0
+        corrob = max(1, int(_safe_float(raw.get("corroboration_count"), 1.0) or 1))
+        blackout = _safe_bool(raw.get("blackout"), False)
+        is_halt = _safe_bool(raw.get("is_exchange_halt"), False)
+        is_shock = _safe_bool(raw.get("is_shock"), False)
+        shock_elig = _safe_bool(raw.get("shock_eligible"), False)
+        ev_type = _safe_str(raw.get("event_type"), "MARKET_FLOW").upper()
+        direction = _safe_str(raw.get("direction"), "NEUTRAL").upper()
+        raw_pairs = raw.get("pairs") if isinstance(raw.get("pairs"), list) else []
+        bp_pairs = raw.get("blackout_pairs") if isinstance(raw.get("blackout_pairs"), list) else []
+        norm_pairs = []
+        for p in list(raw_pairs) + list(bp_pairs):
+            sym = str(p).split("/")[0].upper().strip()
+            if sym and sym not in norm_pairs:
+                norm_pairs.append(sym)
+        core8_hit = any(sym in _CORE8_BASES for sym in norm_pairs)
+
+        score = sev_base_map.get(sev, 18)
+        if blackout or is_halt:
+            score += 22
+        if is_shock:
+            score += 14
+        elif shock_elig:
+            score += 8
+        score += min(12, max(0, corrob - 1) * 6)
+        score += int(round(min(1.0, abs(comp)) * 12.0))
+        if ev_type in _HIGH_IMPACT_EVENT_TYPES:
+            score += 8
+        elif ev_type in _MEDIUM_IMPACT_EVENT_TYPES:
+            score += 4
+        if core8_hit:
+            score += 6
+        impact_score = int(_clamp(score, 5, 99))
+
+        if blackout or is_halt or impact_score >= 80:
+            risk_tier = "CRITICAL"
+        elif is_shock or impact_score >= 60:
+            risk_tier = "HIGH"
+        elif impact_score >= 38:
+            risk_tier = "WATCH"
+        else:
+            risk_tier = "LOW"
+
+        if blackout:
+            policy_effect = "ENTRY BLOCKED"
+        elif is_halt:
+            policy_effect = "EXCHANGE HALT"
+        elif is_shock and direction == "BEARISH":
+            policy_effect = "BEAR SHOCK"
+        elif is_shock and direction == "BULLISH":
+            policy_effect = "BULL SHOCK"
+        elif ev_type == "MACRO_POLICY":
+            policy_effect = "MACRO CATALYST"
+        else:
+            policy_effect = "MONITOR"
+
+        blackout_reason = _safe_str(raw.get("blackout_reason"))
+        if blackout_reason:
+            impact_reason = blackout_reason
+        else:
+            parts = [f"Severity {sev}/5"]
+            if corrob > 1:
+                parts.append(f"Confirmed by {corrob} sources")
+            if core8_hit:
+                parts.append("Core-8: " + ", ".join(s for s in norm_pairs if s in _CORE8_BASES)[:32])
+            elif norm_pairs:
+                parts.append("Pairs: " + ", ".join(norm_pairs[:3]))
+            if abs(comp) >= 0.35:
+                parts.append(f"Strong {direction.lower()} polarity ({comp:+.2f})")
+            impact_reason = " · ".join(parts)
+
+        screened_items.append({
+            "title": title,
+            "source": _safe_str(raw.get("source"), "Feed"),
+            "link": _safe_http_url(raw.get("link")),
+            "published_at": _safe_str(raw.get("published_at") or raw.get("published")),
+            "published_wib": _safe_str(raw.get("published_wib")),
+            "impact_score": impact_score,
+            "risk_tier": risk_tier,
+            "policy_effect": policy_effect,
+            "direction": direction,
+            "event_type": ev_type,
+            "severity": sev,
+            "compound_score": round(float(comp), 3),
+            "corroboration_count": corrob,
+            "pairs": norm_pairs[:5],
+            "core8_hit": core8_hit,
+            "blackout": blackout,
+            "is_shock": is_shock,
+            "impact_reason": impact_reason,
+        })
+
+    tier_rank = {"CRITICAL": 0, "HIGH": 1, "WATCH": 2, "LOW": 3}
+    screened_items.sort(
+        key=lambda x: (
+            tier_rank.get(x["risk_tier"], 3),
+            -x["impact_score"],
+            x["published_at"] or "",
+        )
+    )
+    # Within same tier & score, newest published_at first
+    screened_items.sort(key=lambda x: x["published_at"] or "", reverse=True)
+    screened_items.sort(key=lambda x: -x["impact_score"])
+    screened_items.sort(key=lambda x: tier_rank.get(x["risk_tier"], 3))
+
+    critical_count = sum(1 for x in screened_items if x["risk_tier"] == "CRITICAL")
+    high_count = sum(1 for x in screened_items if x["risk_tier"] in ("CRITICAL", "HIGH"))
+    top_score = screened_items[0]["impact_score"] if screened_items else 0
+
+    if _safe_bool(v35.get("systemic_halt"), False) or critical_count > 0 or any(g["pair"] == "ALL" for g in active_guards):
+        threat_level = "CRITICAL"
+        threat_label = "CRITICAL ALERT · GUARD ACTIVE"
+    elif active_guards or _safe_bool(fast_shock.get("burst_active"), False) or macro_window["state"] != "NONE" or high_count > 0:
+        threat_level = "ELEVATED"
+        threat_label = "ELEVATED WATCH"
+    else:
+        threat_level = "CALM"
+        threat_label = "ALL CLEAR · MONITORING"
+
+    return {
+        "nl_version": nl_version,
+        "threat_level": threat_level,
+        "threat_label": threat_label,
+        "total_screened": int(_safe_float(data.get("total_articles_cached"), len(screened_items)) or len(screened_items)),
+        "feed_count": len(screened_items),
+        "critical_count": critical_count,
+        "high_impact_count": high_count,
+        "top_impact_score": top_score,
+        "active_guards": active_guards[:8],
+        "macro_window": macro_window,
+        "items": screened_items[:20],
+    }
+
+
 def get_sentiment_data() -> dict:
     sent_path = USER_DATA_DIR / "data" / "sentiment_state.json"
     if sent_path.exists():
         try:
             data = json.loads(sent_path.read_text(encoding="utf-8"))
             data["age_sec"] = round(time.time() - sent_path.stat().st_mtime, 1)
+            data["screened_intelligence"] = _enrich_news_screening(data)
             return data
         except Exception:
             pass
-    return {
+    fallback = {
         "last_updated": None,
         "age_sec": None,
         "daemon_status": "UNAVAILABLE",
@@ -736,6 +991,8 @@ def get_sentiment_data() -> dict:
         "pairs": {},
         "recent_feed": [],
     }
+    fallback["screened_intelligence"] = _enrich_news_screening(fallback)
+    return fallback
 
 
 def get_derivatives_data() -> dict:
@@ -880,9 +1137,9 @@ def _derive_short_model_label(strategy_name: str) -> str:
     upper = name.upper()
     if "V32" in upper:
         return "V32-R4"
-    m = re.search(r"V\d+(?:[-_]?R\d+)?", upper)
+    m = re.search(r"V(\d+)(?:[-_]?R(\d+))?", upper)
     if m:
-        return m.group(0).replace("_", "-")
+        return f"V{m.group(1)}-R{m.group(2)}" if m.group(2) else f"V{m.group(1)}"
     parts = [p for p in re.split(r"[_\-\s]+", name) if p]
     return (parts[-1] if parts else name)[:12]
 
@@ -909,10 +1166,11 @@ def build_active_model_meta(strategy_name: str, cfg_info: dict, is_real: bool) -
         "timeframe": "1H / 4H / 1D",
         "whitelist_count": len(cfg_info.get("whitelist") or []),
         "max_open_trades": int(cfg_info.get("max_open_trades") or 8),
+        "news_layer_version": "NL-V3.1",
     }
 
 
-def compute_pair_conviction(col_val, model_label: str = "V34") -> dict:
+def compute_pair_conviction(col_val, model_label: str = "V35-R2") -> dict:
     """
     Compute deterministic 0..100 execution conviction from real Freqtrade Omni
     pair_candles columns across 5 pillars (max 88 when monitoring; 94..99 when armed).
@@ -1278,7 +1536,7 @@ def compute_pair_conviction(col_val, model_label: str = "V34") -> dict:
             "funding": long_funding if direction == "LONG" else short_funding,
         }
         armed_score = int(_clamp(94 + round((side_total / 88.0) * 5.0), 94, 99))
-        lbl = _safe_str(model_label) or "V34"
+        lbl = _safe_str(model_label) or "V35-R2"
         return {
             "conviction_score": armed_score,
             "candidate_direction": direction,
@@ -1408,7 +1666,7 @@ def get_bot_market_intelligence(mode: str) -> list:
     sc_cfg = _ft_api_get(norm, "show_config", timeout=3.0) or {}
     active_model_label = _derive_short_model_label(sc_cfg.get("strategy") or cfg_info.get("strategy") or "")
     if active_model_label == "OFFLINE":
-        active_model_label = "V34"
+        active_model_label = "V35-R2"
     tickers = get_public_tickers(pairs)
     deriv = get_derivatives_data()
     deriv_pairs = deriv.get("pairs", {})
